@@ -3,3 +3,10 @@
 
 # Ada Library Information
 *.ali
+
+# Build output and plugin runtime data
+bin/
+dist/
+.dbx-dev/
+node_modules/
+*.dbxp
