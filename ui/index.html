@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Redis 集群客户端</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div id="envBanner" class="env-banner" hidden></div>
+  <header class="topbar">
+    <span class="brand">Redis 集群客户端</span>
+    <select id="connSelect" class="grow"></select>
+    <button id="btnConnect" class="primary">连接</button>
+    <span id="connStatus" class="badge gray">未连接</span>
+    <button id="btnEditConn" class="ghost">⚙ 编辑连接</button>
+    <button id="btnNewConn" class="ghost">＋ 新建连接</button>
+    <button id="btnRestoreCache" class="ghost" hidden>从浏览器缓存恢复连接</button>
+  </header>
+
+  <div id="topologyBar" class="topo-bar" hidden></div>
+  <div id="auditInfo" class="audit-bar" hidden></div>
+
+  <main class="cols">
+    <section class="pane keys-pane">
+      <h4>KEY 浏览（SCAN 翻页）</h4>
+      <div class="filter-row">
+        <select id="patternPreset">
+          <option value="">（全部 key）</option>
+          <option value="pnl:*">pnl:*</option>
+          <option value="pnl:netflow:*">pnl:netflow:*</option>
+          <option value="pnl:seen:*">pnl:seen:*</option>
+          <option value="gateway:kafka:*">gateway:kafka:*</option>
+          <option value="__custom__">自定义…</option>
+        </select>
+        <input id="patternInput" class="grow mono" placeholder="pattern，如 pnl:netflow:20261130:*" />
+        <select id="countSelect" title="每页条数">
+          <option value="50">50 条/页</option>
+          <option value="100">100 条/页</option>
+          <option value="200">200 条/页</option>
+        </select>
+        <button id="btnRefresh">刷新</button>
+      </div>
+      <div id="scanErrors" class="scan-errors" hidden></div>
+      <div class="table-wrap">
+        <table id="keyTable">
+          <thead>
+            <tr><th>key</th><th>类型</th><th class="right">TTL</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="pager">
+        <button id="btnPrev">← 上一页</button>
+        <button id="btnNext">下一页 →</button>
+        <span id="pageInfo" class="grow right muted"></span>
+      </div>
+    </section>
+
+    <section class="pane detail-pane">
+      <h4>KEY 详情</h4>
+      <div id="detailEmpty" class="empty">在左侧点击一个 key，或先连接 Redis</div>
+      <div id="detailBody" hidden>
+        <div class="kv">
+          <span class="kv-label">key</span>
+          <code id="dKey" class="mono"></code>
+        </div>
+        <div class="kv">
+          <span class="kv-label">位置</span>
+          <span id="dSlot" class="mono muted"></span>
+        </div>
+        <div class="kv">
+          <span class="kv-label">类型</span>
+          <span id="dType" class="badge blue"></span>
+          <span class="kv-label" style="width:auto;margin-left:10px">TTL</span>
+          <span id="dTtl" class="mono"></span>
+          <button id="btnTtl" class="ghost">改 TTL</button>
+          <button id="btnPersist" class="ghost">移除 TTL</button>
+        </div>
+        <div id="valueArea" class="value-area"></div>
+        <div class="actions">
+          <button id="btnNewKey">＋ 新增 key</button>
+          <span class="grow"></span>
+          <button id="btnRename">重命名 key</button>
+          <button id="btnDelete" class="danger">删除 key (UNLINK)</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 连接编辑 -->
+  <div id="connModal" class="modal-mask" hidden>
+    <div class="dialog">
+      <h3 id="connModalTitle">新建连接</h3>
+      <div class="form-grid">
+        <label>名称<input id="fName" placeholder="测试集群" /></label>
+        <label>Host<input id="fHost" placeholder="zh-redis-cluster-1.idc-dev.bitv-ex.com（1~6 任意入口均可）" /></label>
+        <label>Port<input id="fPort" type="number" value="7001" /></label>
+        <label>密码<input id="fPassword" type="password" placeholder="留空表示不修改/无密码" /></label>
+        <label class="check"><input id="fTls" type="checkbox" /> 启用 TLS</label>
+        <label>CA 证书路径<input id="fCa" placeholder="/path/to/ca.pem（sidecar 直接读文件）" /></label>
+        <label>或粘贴 CA PEM<textarea id="fCaPem" rows="3" placeholder="-----BEGIN CERTIFICATE-----…（与路径二选一，路径优先）"></textarea></label>
+        <label class="check"><input id="fSkipHost" type="checkbox" /> 跳过 hostname 校验（证书无 SAN / 集群节点为 IP 时必勾）</label>
+        <label class="check"><input id="fCluster" type="checkbox" checked /> 集群模式</label>
+        <label>DB（仅单机）<input id="fDb" type="number" value="0" min="0" /></label>
+      </div>
+      <div id="connTestResult" class="test-result"></div>
+      <div class="d-actions">
+        <button id="btnTestConn">测试连接</button>
+        <button id="btnDeleteConn" class="danger" hidden>删除连接</button>
+        <span class="grow"></span>
+        <button id="btnCancelConn">取消</button>
+        <button id="btnSaveConn" class="primary">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 通用确认 -->
+  <div id="confirmModal" class="modal-mask" hidden>
+    <div class="dialog">
+      <div class="d-title">⚠️ 确认写操作</div>
+      <div id="confirmText" class="d-body"></div>
+      <div class="d-actions">
+        <button id="btnConfirmCancel">取消</button>
+        <button id="btnConfirmOk" class="danger">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="./rpc.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

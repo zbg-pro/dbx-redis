@@ -10,3 +10,6 @@ dist/
 .dbx-dev/
 node_modules/
 *.dbxp
+
+# 本地 dev host（模拟 DBX 宿主，不入库）
+scripts/devhost.mjs
