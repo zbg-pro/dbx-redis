@@ -133,7 +133,9 @@ func readString(ctx context.Context, client redis.UniversalClient, key string) (
 		return nil, err
 	}
 	if length > int64(codec.DefaultMaxBytes) {
-		head, err := client.GetRange(ctx, key, 0, int64(codec.DefaultMaxBytes-1)).Result()
+		// 多取 3 字节：让 codec.Truncate 在 64KB 边界处能回退到完整字符的
+		// 起始位置，避免把 3/4 字节字符切成半截后被误判为二进制。
+		head, err := client.GetRange(ctx, key, 0, int64(codec.DefaultMaxBytes+2)).Result()
 		if err != nil {
 			return nil, err
 		}

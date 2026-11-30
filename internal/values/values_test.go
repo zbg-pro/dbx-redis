@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/redis/go-redis/v9"
 
@@ -304,6 +305,57 @@ func TestIntegrationReadStringTruncated(t *testing.T) {
 	}
 	if text != raw[:codec.DefaultMaxBytes] {
 		t.Fatal("截断内容不是原值前 64KB")
+	}
+}
+
+func TestIntegrationReadStringTruncatedUTF8(t *testing.T) {
+	client := itClient(t)
+	ctx := context.Background()
+	key := itKey(t, client, "big-cjk")
+	// 40000 个 3 字节汉字 = 120000 字节：64KB 边界落在字符中间，
+	// 截断必须回退到字符边界，否则整值会被 DecodeString 判成 hex。
+	raw := strings.Repeat("中", 40000)
+	if err := client.Set(ctx, key, raw, 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := ReadKey(ctx, client, key, ReadOptions{})
+	if err != nil {
+		t.Fatalf("ReadKey error = %v", err)
+	}
+	if got, ok := r["length"].(int64); !ok || got != int64(len(raw)) {
+		t.Fatalf("length = %v，want %d", r["length"], len(raw))
+	}
+	d := asDecoded(t, r["value"])
+	if d.Encoding != "utf8" {
+		t.Fatalf("encoding = %q，want utf8（截断不能把多字节字符切成半截）", d.Encoding)
+	}
+	if !d.Truncated {
+		t.Fatal("truncated = false，want true")
+	}
+	if d.Editable {
+		t.Fatal("editable = true，want false（截断后不可编辑）")
+	}
+	text := asText(t, d)
+	if !utf8.ValidString(text) {
+		t.Fatal("截断结果不是合法 UTF-8")
+	}
+	if len(text) > codec.DefaultMaxBytes {
+		t.Fatalf("text 长度 = %d，超过 %d", len(text), codec.DefaultMaxBytes)
+	}
+	// 3 字节字符，截断点必须落在字符边界上。
+	if len(text)%3 != 0 {
+		t.Fatalf("截断点不在字符边界：长度 %d", len(text))
+	}
+	if text != strings.Repeat("中", len(text)/3) {
+		t.Fatal("截断结果不是原值的前缀")
+	}
+	if strings.ContainsRune(text, utf8.RuneError) {
+		t.Fatal("截断结果含替换字符，说明切坏了 UTF-8")
+	}
+	// 只允许为了对齐字符边界回退不足一个 4 字节字符。
+	if len(text) < codec.DefaultMaxBytes-3 {
+		t.Fatalf("text 长度 = %d，回退过多（应尽量接近 %d）", len(text), codec.DefaultMaxBytes)
 	}
 }
 
