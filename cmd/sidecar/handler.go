@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net"
@@ -15,6 +16,7 @@ import (
 	dbxpluginsdk "github.com/t8y2/dbx/plugins/sdk/go/dbx-plugin-sdk"
 
 	"github.com/zbg-pro/dbx-redis/internal/audit"
+	"github.com/zbg-pro/dbx-redis/internal/codec"
 	"github.com/zbg-pro/dbx-redis/internal/config"
 	"github.com/zbg-pro/dbx-redis/internal/rediscli"
 	"github.com/zbg-pro/dbx-redis/internal/scanner"
@@ -450,6 +452,10 @@ func (s redisNodeScanner) Scan(ctx context.Context, cursor uint64, match string,
 
 // enrichKeys 给扫描结果补上 type/ttl（与 Web 版一致，前端 key 列表直接展示）。
 // 按 50 个一批并发查询，避免整页串行往返。
+//
+// key 在 JSON 边界必须区分编码：非法 UTF-8 字节会被 encoding/json 替换成
+// U+FFFD，原始 key 永久丢失，前端再点开就会带坏 key 查不到。因此非 UTF-8
+// key 以 hex 返回并标记 openable=false，由前端置灰不可点。
 func (h *Handler) enrichKeys(ctx context.Context, client redis.UniversalClient, keys []string) []map[string]any {
 	items := make([]map[string]any, len(keys))
 	const chunk = 50
@@ -461,24 +467,47 @@ func (h *Handler) enrichKeys(ctx context.Context, client redis.UniversalClient, 
 		}
 		var wg sync.WaitGroup
 		for i := start; i < end; i++ {
+			realKey := keys[i]
+			text, encoding, openable := keyIdentity(realKey)
+			items[i] = map[string]any{"key": text, "keyEncoding": encoding, "openable": openable}
+
 			wg.Add(1)
-			go func(i int, key string) {
+			go func(i int, realKey string) {
 				defer wg.Done()
-				typ, err := client.Type(ctx, key).Result()
+				typ, err := client.Type(ctx, realKey).Result()
 				if err != nil {
-					items[i] = map[string]any{"key": key, "type": "?", "ttl": nil}
+					items[i]["type"] = "?"
+					items[i]["ttl"] = nil
 					return
 				}
 				var ttl any
-				if duration, ttlErr := client.TTL(ctx, key).Result(); ttlErr == nil {
+				if duration, ttlErr := client.TTL(ctx, realKey).Result(); ttlErr == nil {
 					ttl = ttlSeconds(duration)
 				}
-				items[i] = map[string]any{"key": key, "type": strings.ToLower(typ), "ttl": ttl}
-			}(i, keys[i])
+				items[i]["type"] = strings.ToLower(typ)
+				items[i]["ttl"] = ttl
+			}(i, realKey)
 		}
 		wg.Wait()
 	}
 	return items
+}
+
+// keyIdentity 判定 key 能否以 UTF-8 安全穿过 JSON：文本 key 原样返回，
+// 二进制 key 返回 hex 并标记不可打开。复用 codec 的判定口径（UTF-8 且不含 NUL），
+// 与值展示保持一致。
+func keyIdentity(key string) (text, encoding string, openable bool) {
+	decoded := codec.DecodeString(key)
+	if decoded.Encoding == "hex" {
+		if decoded.Hex != nil {
+			return *decoded.Hex, "hex", false
+		}
+		return hex.EncodeToString([]byte(key)), "hex", false
+	}
+	if decoded.Text != nil {
+		return *decoded.Text, "utf8", true
+	}
+	return key, "utf8", false
 }
 
 // ttlSeconds 与 values 包保持一致：go-redis 对 -1/-2 返回纳秒形式的负值，

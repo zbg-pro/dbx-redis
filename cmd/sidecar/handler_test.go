@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -344,6 +345,9 @@ func TestRedisKeysFirstPageAndContinuation(t *testing.T) {
 		if item["type"] != "string" || item["ttl"] != float64(-1) {
 			t.Fatalf("key 详情应为 string/-1，实际 %#v", item)
 		}
+		if item["keyEncoding"] != "utf8" || item["openable"] != true {
+			t.Fatalf("合法 UTF-8 key 应标记 utf8/openable，实际 %#v", item)
+		}
 	}
 
 	// 同一 sessionId 续跑，模拟前端超时后重试。
@@ -446,6 +450,94 @@ func TestRedisKeysResumeSessionAfterTimeout(t *testing.T) {
 	}))
 	if code != 404 || message == "" {
 		t.Fatalf("未知会话期望 404 + 中文 message，实际 %d（%q）", code, message)
+	}
+}
+
+// TestRedisKeysBinaryKey 断言非 UTF-8 key 在 RPC 边界以 hex 形式返回并标记
+// openable=false，避免 JSON 把原始字节替换成 U+FFFD 后前端带坏 key 去查询。
+func TestRedisKeysBinaryKey(t *testing.T) {
+	it := redisIT(t)
+	ctx := context.Background()
+	rawKey := append([]byte("dbx:it:binary:"), 0xff, 0xfe, 0x01)
+	key := string(rawKey)
+	if err := it.Set(ctx, key, "v", 0).Err(); err != nil {
+		t.Fatalf("写入非 UTF-8 key 失败：%v", err)
+	}
+	t.Cleanup(func() { it.Del(context.Background(), key) })
+
+	handler, _ := newTestHandler(t)
+	client := startServer(t, handler)
+	connID := saveLocalConnection(t, client)
+
+	result := resultOf(t, client.call(t, 1, "redis/keys", map[string]any{
+		"connId":  connID,
+		"pattern": "dbx:it:binary:*",
+		"count":   10,
+	}))
+	items, ok := result["keys"].([]any)
+	if !ok || len(items) != 1 {
+		t.Fatalf("期望扫到 1 个非 UTF-8 key，实际 %#v", result["keys"])
+	}
+	item, _ := items[0].(map[string]any)
+	if item["keyEncoding"] != "hex" || item["openable"] != false {
+		t.Fatalf("非 UTF-8 key 应标记 hex/openable=false，实际 %#v", item)
+	}
+	if want := hex.EncodeToString(rawKey); item["key"] != want {
+		t.Fatalf("key 应为 hex %q，实际 %v", want, item["key"])
+	}
+	if item["type"] != "string" || item["ttl"] != float64(-1) {
+		t.Fatalf("非 UTF-8 key 的 type/ttl 不正确：%#v", item)
+	}
+}
+
+// TestRedisConnectionObjectParams 锁定设计表主路径：redis/test 与 redis/keys
+// 用完整 connection 对象入参（而非 connId），并固定缺 name 时的 400 行为。
+func TestRedisConnectionObjectParams(t *testing.T) {
+	it := redisIT(t)
+	ctx := context.Background()
+	key := "dbx:it:connobj"
+	if err := it.Set(ctx, key, "v", 0).Err(); err != nil {
+		t.Fatalf("写入测试 key 失败：%v", err)
+	}
+	t.Cleanup(func() { it.Del(context.Background(), key) })
+
+	handler, _ := newTestHandler(t)
+	client := startServer(t, handler)
+
+	connection := map[string]any{
+		"id":      "conn-object",
+		"name":    "对象入参",
+		"host":    "127.0.0.1",
+		"port":    6399,
+		"db":      0,
+		"cluster": false,
+		"tls":     false,
+	}
+
+	testResult := resultOf(t, client.call(t, 1, "redis/test", map[string]any{"connection": connection}))
+	if testResult["ok"] != true {
+		t.Fatalf("connection 对象 redis/test 期望 ok=true：%#v", testResult)
+	}
+
+	keysResult := resultOf(t, client.call(t, 2, "redis/keys", map[string]any{
+		"connection": connection,
+		"pattern":    key,
+		"count":      10,
+	}))
+	if sessionID, _ := keysResult["sessionId"].(string); sessionID == "" {
+		t.Fatalf("connection 对象 redis/keys 未返回 sessionId：%#v", keysResult)
+	}
+	names := keyNames(t, keysResult)
+	if len(names) != 1 || names[0] != key {
+		t.Fatalf("connection 对象 redis/keys 期望命中 %q，实际 %v", key, names)
+	}
+
+	// 未填名称先点「测试连接」：当前契约是 400，锁定该行为。
+	code, message := errorOf(t, client.call(t, 3, "redis/test", map[string]any{
+		"connection": map[string]any{"host": "127.0.0.1", "port": 6399},
+	}))
+	if code != 400 || !strings.Contains(message, "名称") {
+		t.Fatalf("connection 缺 name 期望 400 + 名称提示，实际 %d（%q）", code, message)
 	}
 }
 
