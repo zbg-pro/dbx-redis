@@ -157,6 +157,17 @@ func PingAndTopology(ctx context.Context, c config.Connection) ([]topology.SlotR
 	}
 	defer func() { _ = client.Close() }()
 
+	ranges, err := Topology(ctx, client)
+	if err != nil {
+		return nil, errors.New(DiagnoseFailure(c, err))
+	}
+	return ranges, nil
+}
+
+// Topology 读取已建立客户端的槽位拓扑：集群客户端执行 CLUSTER SLOTS，
+// 单机客户端按约定返回空切片。复用 Registry 缓存的客户端可避免每页扫描
+// 都重新建连。
+func Topology(ctx context.Context, client redis.UniversalClient) ([]topology.SlotRange, error) {
 	cluster, ok := client.(*redis.ClusterClient)
 	if !ok {
 		return []topology.SlotRange{}, nil
@@ -164,7 +175,7 @@ func PingAndTopology(ctx context.Context, c config.Connection) ([]topology.SlotR
 
 	slots, err := cluster.ClusterSlots(ctx).Result()
 	if err != nil {
-		return nil, errors.New(DiagnoseFailure(c, err))
+		return nil, err
 	}
 	return slotsToRanges(slots)
 }
