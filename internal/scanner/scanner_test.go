@@ -356,6 +356,64 @@ func TestPageRejectsMissingNode(t *testing.T) {
 	}
 }
 
+func TestPageRejectsExpandedTopology(t *testing.T) {
+	sc := NewScanner()
+	ns := nodes(7001, 7002)
+	sid := sc.Start(ns[:1], "", "c1")
+
+	// 拓扑新增了 7002，会话只包含 7001：不能静默少扫一个主节点。
+	clients := clientsFor(
+		ns[0], &fakeScanner{replies: []scanReply{{cursor: 0, keys: []string{"a"}}}},
+		ns[1], &fakeScanner{replies: []scanReply{{cursor: 0, keys: []string{"b"}}}},
+	)
+	_, err := sc.Page(sid, clients, "c1", 50, 0, 0)
+	if !errors.Is(err, ErrSessionConflict) {
+		t.Fatalf("拓扑新增节点应返回 ErrSessionConflict，got %v", err)
+	}
+	if !strings.Contains(err.Error(), "拓扑") && !strings.Contains(err.Error(), "会话") {
+		t.Fatalf("错误信息应为中文提示，got %q", err.Error())
+	}
+}
+
+func TestPageFallsBackWhenCountNonPositive(t *testing.T) {
+	sc := NewScanner()
+	ns := nodes(7001)
+	sid := sc.Start(ns, "", "c1")
+
+	fs := &fakeScanner{replies: []scanReply{
+		{cursor: 0, keys: []string{"k1", "k2", "k3"}},
+	}}
+	res, err := sc.Page(sid, clientsFor(ns[0], fs), "c1", 0, 0, 0)
+	if err != nil {
+		t.Fatalf("Page 返回错误：%v", err)
+	}
+	if len(res.Keys) != 3 {
+		t.Fatalf("count=0 应回落到默认页大小并返回全部命中，got %v", res.Keys)
+	}
+	if !res.Done {
+		t.Fatalf("节点扫完且 pending 为空，done 应为 true")
+	}
+	if res.ScannedRounds != 1 {
+		t.Fatalf("count=0 不应阻止扫描，scannedRounds = %d, want 1", res.ScannedRounds)
+	}
+}
+
+func TestPageFallsBackWhenCountNegative(t *testing.T) {
+	sc := NewScanner()
+	ns := nodes(7001)
+	sid := sc.Start(ns, "", "c1")
+
+	fs := &fakeScanner{replies: []scanReply{{cursor: 0, keys: []string{"k1"}}}}
+	res, err := sc.Page(sid, clientsFor(ns[0], fs), "c1", -5, 0, 0)
+	if err != nil {
+		t.Fatalf("Page 返回错误：%v", err)
+	}
+	assertKeys(t, res.Keys, []string{"k1"})
+	if !res.Done {
+		t.Fatalf("负数 count 不应阻止扫描，done 应为 true")
+	}
+}
+
 func TestPageRejectsForeignConnID(t *testing.T) {
 	sc := NewScanner()
 	ns := nodes(7001)
@@ -461,6 +519,12 @@ func TestPageDefaultsScanCountAndRounds(t *testing.T) {
 		if c != DefaultScanCount {
 			t.Fatalf("scanCount 默认值应为 %d，got %d", DefaultScanCount, c)
 		}
+	}
+}
+
+func TestDefaultPageCountIsSane(t *testing.T) {
+	if DefaultPageCount <= 0 {
+		t.Fatalf("DefaultPageCount 必须为正，got %d", DefaultPageCount)
 	}
 }
 

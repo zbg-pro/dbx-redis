@@ -36,6 +36,10 @@ const (
 	// DefaultMaxRounds 是单页内每个节点的 SCAN 轮数预算，防止极稀疏的
 	// pattern 让一次请求长时间不返回。
 	DefaultMaxRounds = 100
+	// DefaultPageCount 是调用方传入非正页大小时的回落值。与 scanCount、
+	// maxRounds 的处理保持一致：非法入参回落默认而不是新增错误分支，
+	// 否则 count<=0 会让会话永远返回空页、游标不推进。
+	DefaultPageCount = 100
 	// DefaultSeenLimit 是跨页去重集合的上限，约 40 万 key。
 	DefaultSeenLimit = 400000
 	// DefaultTTL 是扫描会话的空闲存活时间。
@@ -219,6 +223,9 @@ func (s *Scanner) Page(sessionID string, clients map[string]NodeScanner, connID 
 	if maxRounds <= 0 {
 		maxRounds = DefaultMaxRounds
 	}
+	if count <= 0 {
+		count = DefaultPageCount
+	}
 
 	s.cleanup(now)
 	value, ok := s.sessions.Load(sessionID)
@@ -239,6 +246,13 @@ func (s *Scanner) Page(sessionID string, clients map[string]NodeScanner, connID 
 	for _, key := range sess.order {
 		if _, ok := clients[key]; !ok {
 			return PageResult{}, fmt.Errorf("%w：节点 %s 不在当前拓扑中（拓扑变化或节点掉线），请刷新后重试", ErrSessionConflict, key)
+		}
+	}
+	// 反向校验：拓扑新增主节点时 clients 会多出会话未包含的节点，静默跳过会
+	// 少扫一整个主节点且没有任何痕迹，必须按"节点集合不一致"拒绝。
+	for key := range clients {
+		if _, ok := sess.cursors[key]; !ok {
+			return PageResult{}, fmt.Errorf("%w：当前拓扑新增了会话未包含的节点 %s，请刷新后重试", ErrSessionConflict, key)
 		}
 	}
 
