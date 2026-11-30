@@ -219,16 +219,20 @@ func assertTargetOverwritable(ctx context.Context, client redis.UniversalClient,
 }
 
 // readTargetBuffer 读取本次写操作会覆盖到的旧值，用于覆盖防线判断。
-// 只有 setString/create（整个 key）、hset（字段）、lset（下标）有目标旧值。
+// 只有 setString（整个 key）、hset（字段）、lset（下标）有目标旧值；
+// create 按 type 决定目标：string 看整个 key、hash 看字段，list/set/zset 是追加语义，无目标。
 func readTargetBuffer(ctx context.Context, client redis.UniversalClient, key string, edit Edit) (string, bool, error) {
 	switch {
-	case edit.Op == "setString" || edit.Op == "create":
+	case edit.Op == "setString" || (edit.Op == "create" && edit.Type != nil && *edit.Type == "string"):
 		raw, err := client.Get(ctx, key).Result()
 		if errors.Is(err, redis.Nil) {
 			return "", false, nil
 		}
 		return raw, err == nil, err
-	case edit.Op == "hset" && edit.Field != nil:
+	case edit.Op == "hset" || (edit.Op == "create" && edit.Type != nil && *edit.Type == "hash"):
+		if edit.Field == nil {
+			return "", false, nil
+		}
 		raw, err := client.HGet(ctx, key, *edit.Field).Result()
 		if errors.Is(err, redis.Nil) {
 			return "", false, nil
@@ -246,6 +250,7 @@ func readTargetBuffer(ctx context.Context, client redis.UniversalClient, key str
 }
 
 // oldValueFor 读取写前旧值快照，结构对齐 Web 版 oldValueFor。
+// create 按 type 复用对应写操作的快照字段，避免「覆盖已有 string/hash」时审计丢值。
 func oldValueFor(ctx context.Context, client redis.UniversalClient, key string, edit Edit) (map[string]any, error) {
 	typ, err := client.Type(ctx, key).Result()
 	if err != nil {
@@ -256,7 +261,23 @@ func oldValueFor(ctx context.Context, client redis.UniversalClient, key string, 
 		return map[string]any{"type": "none"}, nil
 	}
 
-	switch edit.Op {
+	op := edit.Op
+	if op == "create" && edit.Type != nil {
+		switch *edit.Type {
+		case "string":
+			op = "setString"
+		case "hash":
+			op = "hset"
+		case "set":
+			op = "sadd"
+		case "zset":
+			op = "zadd"
+		case "list":
+			op = "rpush"
+		}
+	}
+
+	switch op {
 	case "setString":
 		raw, err := client.Get(ctx, key).Result()
 		if err != nil && !errors.Is(err, redis.Nil) {

@@ -397,6 +397,113 @@ func TestIntegrationApplyEditCreateAllTypes(t *testing.T) {
 	}
 }
 
+func TestIntegrationApplyEditCreateOnExistingCollections(t *testing.T) {
+	client := itClient(t)
+	ctx := context.Background()
+
+	// 已有 hash 上 create hash：类型匹配，纯追加，应成功且保留原字段。
+	hashKey := itKey(t, client, "edit-create-existing-hash")
+	if err := client.HSet(ctx, hashKey, "f0", "v0").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ApplyEdit(ctx, client, hashKey, Edit{Op: "create", Type: strPtr("hash"), Field: strPtr("f1"), Value: strPtr("v1")}, EditOptions{}); err != nil {
+		t.Fatalf("已有 hash 上 create hash 失败：%v", err)
+	}
+	if got, err := client.HGet(ctx, hashKey, "f0").Result(); err != nil || got != "v0" {
+		t.Fatalf("原字段 f0 = %q, %v，want v0", got, err)
+	}
+	if got, err := client.HGet(ctx, hashKey, "f1").Result(); err != nil || got != "v1" {
+		t.Fatalf("新字段 f1 = %q, %v，want v1", got, err)
+	}
+
+	// 已有 set 上 create set：追加成员，应成功且保留原成员。
+	setKey := itKey(t, client, "edit-create-existing-set")
+	if err := client.SAdd(ctx, setKey, "m0").Err(); err != nil {
+		t.Fatal(err)
+	}
+	result, err := ApplyEdit(ctx, client, setKey, Edit{Op: "create", Type: strPtr("set"), Member: strPtr("m1")}, EditOptions{})
+	mustOK(t, result, err)
+	if old := mustOldValue(t, result); old["member"] != "m1" {
+		t.Fatalf("oldValue.member = %v，want m1", old["member"])
+	}
+	if ok, err := client.SIsMember(ctx, setKey, "m0").Result(); err != nil || !ok {
+		t.Fatalf("原成员 m0 = %v, %v，want true", ok, err)
+	}
+	if ok, err := client.SIsMember(ctx, setKey, "m1").Result(); err != nil || !ok {
+		t.Fatalf("新成员 m1 = %v, %v，want true", ok, err)
+	}
+
+	// 已有 list 上 create list：尾部追加，应成功且保留原元素。
+	listKey := itKey(t, client, "edit-create-existing-list")
+	if err := client.RPush(ctx, listKey, "e0").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ApplyEdit(ctx, client, listKey, Edit{Op: "create", Type: strPtr("list"), Value: strPtr("e1")}, EditOptions{}); err != nil {
+		t.Fatalf("已有 list 上 create list 失败：%v", err)
+	}
+	if got, err := client.LRange(ctx, listKey, 0, -1).Result(); err != nil || strings.Join(got, ",") != "e0,e1" {
+		t.Fatalf("list = %v, %v，want [e0 e1]", got, err)
+	}
+
+	// 已有 zset 上 create zset：追加成员并记录旧 score。
+	zsetKey := itKey(t, client, "edit-create-existing-zset")
+	if err := client.ZAdd(ctx, zsetKey, redis.Z{Score: 1, Member: "m0"}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	result, err = ApplyEdit(ctx, client, zsetKey, Edit{Op: "create", Type: strPtr("zset"), Member: strPtr("m1"), Score: floatPtr(2)}, EditOptions{})
+	mustOK(t, result, err)
+	if old := mustOldValue(t, result); old["member"] != "m1" {
+		t.Fatalf("oldValue.member = %v，want m1", old["member"])
+	}
+	if score, err := client.ZScore(ctx, zsetKey, "m0").Result(); err != nil || score != 1 {
+		t.Fatalf("原成员 score = %v, %v，want 1", score, err)
+	}
+	if score, err := client.ZScore(ctx, zsetKey, "m1").Result(); err != nil || score != 2 {
+		t.Fatalf("新成员 score = %v, %v，want 2", score, err)
+	}
+}
+
+func TestIntegrationApplyEditCreateStringSnapshotsOldValue(t *testing.T) {
+	client := itClient(t)
+	ctx := context.Background()
+	key := itKey(t, client, "edit-create-overwrite")
+	if err := client.Set(ctx, key, "old-text", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	writer, path := itAudit(t)
+	result, err := ApplyEdit(ctx, client, key, Edit{
+		Op:    "create",
+		Type:  strPtr("string"),
+		Value: strPtr("new-text"),
+	}, EditOptions{Audit: writer})
+	mustOK(t, result, err)
+
+	old := mustOldValue(t, result)
+	if old["type"] != "string" {
+		t.Fatalf("oldValue.type = %v，want string", old["type"])
+	}
+	if snapshot := mustSnapshot(t, old); snapshot.Text == nil || *snapshot.Text != "old-text" {
+		t.Fatalf("oldValue.value = %+v，want 文本 old-text", snapshot)
+	}
+
+	rows := auditRows(t, path)
+	if len(rows) != 1 {
+		t.Fatalf("审计行数 = %d，want 1", len(rows))
+	}
+	auditOld, ok := rows[0]["oldValue"].(map[string]any)
+	if !ok {
+		t.Fatalf("审计 oldValue 类型 = %T", rows[0]["oldValue"])
+	}
+	auditValue, ok := auditOld["value"].(map[string]any)
+	if !ok || auditValue["text"] != "old-text" {
+		t.Fatalf("审计 oldValue.value = %v，want text=old-text", auditOld["value"])
+	}
+	if got, err := client.Get(ctx, key).Result(); err != nil || got != "new-text" {
+		t.Fatalf("GET = %q, %v，want new-text", got, err)
+	}
+}
+
 func TestIntegrationApplyEditRejectsBinaryTargets(t *testing.T) {
 	client := itClient(t)
 	ctx := context.Background()
@@ -527,19 +634,28 @@ func TestIntegrationApplyEditAuditFailureSetsWarning(t *testing.T) {
 func TestIntegrationApplyEditWrongTypeRejectedInChinese(t *testing.T) {
 	client := itClient(t)
 	ctx := context.Background()
-	key := itKey(t, client, "edit-wrongtype")
-	if err := client.Set(ctx, key, "v", 0).Err(); err != nil {
+
+	// hset 打在 string key 上：读目标旧值即暴露真实类型不匹配。
+	strKey := itKey(t, client, "edit-wrongtype-str")
+	if err := client.Set(ctx, strKey, "v", 0).Err(); err != nil {
 		t.Fatal(err)
 	}
-
-	_, err := ApplyEdit(ctx, client, key, Edit{Op: "hset", Field: strPtr("f"), Value: strPtr("1")}, EditOptions{})
+	_, err := ApplyEdit(ctx, client, strKey, Edit{Op: "hset", Field: strPtr("f"), Value: strPtr("1")}, EditOptions{})
 	if err == nil || !strings.Contains(err.Error(), "类型与操作不匹配") {
-		t.Fatalf("WRONGTYPE 错误 = %v，want 中文类型不匹配提示", err)
+		t.Fatalf("hset on string 错误 = %v，want 中文类型不匹配提示", err)
 	}
 
-	_, err = ApplyEdit(ctx, client, key, Edit{Op: "create", Type: strPtr("set"), Member: strPtr("m")}, EditOptions{})
+	// setString 打在 hash key 上：覆盖防线 GET 返回 WRONGTYPE。
+	hashKey := itKey(t, client, "edit-wrongtype-hash")
+	if err := client.HSet(ctx, hashKey, "f", "v").Err(); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ApplyEdit(ctx, client, hashKey, Edit{Op: "setString", Value: strPtr("x")}, EditOptions{})
 	if err == nil || !strings.Contains(err.Error(), "类型与操作不匹配") {
-		t.Fatalf("create WRONGTYPE 错误 = %v，want 中文类型不匹配提示", err)
+		t.Fatalf("setString on hash 错误 = %v，want 中文类型不匹配提示", err)
+	}
+	if got, err := client.HGet(ctx, hashKey, "f").Result(); err != nil || got != "v" {
+		t.Fatalf("被拒绝后 hash 字段 = %q, %v，want v", got, err)
 	}
 }
 
