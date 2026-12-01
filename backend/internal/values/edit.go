@@ -35,19 +35,20 @@ const editRedactLimit = 512
 // Edit 是一次写操作的完整描述，字段与前端提交的 JSON 一一对应。
 // 必填字段用指针区分「未提供」与「零值」。
 type Edit struct {
-	Op                     string   `json:"op"`
-	Value                  *string  `json:"value"`
-	Member                 *string  `json:"member"`
-	Field                  *string  `json:"field"`
-	NewKey                 *string  `json:"newKey"`
-	Score                  *float64 `json:"score"`
-	Index                  *int     `json:"index"`
-	Count                  *int     `json:"count"`
-	Seconds                *int64   `json:"seconds"`
-	Type                   *string  `json:"type"`
-	ValueEncoding          *string  `json:"valueEncoding"`
-	ConfirmOverwriteBinary *bool    `json:"confirmOverwriteBinary"`
-	ConfirmOverwriteBig    *bool    `json:"confirmOverwriteBig"`
+	Op                       string   `json:"op"`
+	Value                    *string  `json:"value"`
+	Member                   *string  `json:"member"`
+	Field                    *string  `json:"field"`
+	NewKey                   *string  `json:"newKey"`
+	Score                    *float64 `json:"score"`
+	Index                    *int     `json:"index"`
+	Count                    *int     `json:"count"`
+	Seconds                  *int64   `json:"seconds"`
+	Type                     *string  `json:"type"`
+	ValueEncoding            *string  `json:"valueEncoding"`
+	ConfirmOverwriteBinary   *bool    `json:"confirmOverwriteBinary"`
+	ConfirmOverwriteBig      *bool    `json:"confirmOverwriteBig"`
+	ConfirmOverwriteExisting *bool    `json:"confirmOverwriteExisting"`
 }
 
 // EditOptions 是写操作的运行期依赖。
@@ -63,6 +64,9 @@ type EditOptions struct {
 // ApplyEdit 执行一次类型化写操作，返回 {ok, oldValue, warning?}。
 func ApplyEdit(ctx context.Context, client redis.UniversalClient, key string, edit Edit, opts EditOptions) (map[string]any, error) {
 	if err := validateEdit(key, edit, opts); err != nil {
+		return nil, err
+	}
+	if err := assertCreateTargetNew(ctx, client, key, edit); err != nil {
 		return nil, err
 	}
 	if err := assertTargetOverwritable(ctx, client, key, edit); err != nil {
@@ -198,54 +202,166 @@ func requireMember(edit Edit) error {
 	return nil
 }
 
-// assertTargetOverwritable 是覆盖写防线：目标旧值若是二进制或被截断的超大值，
-// 必须由调用方显式确认，否则拒绝写入（不能只靠前端禁用）。
-func assertTargetOverwritable(ctx context.Context, client redis.UniversalClient, key string, edit Edit) error {
-	target, exists, err := readTargetBuffer(ctx, client, key, edit)
+// assertCreateTargetNew 阻止 create 静默命中已存在的 key：整 key 覆盖（string）
+// 或往已有集合写入都必须由调用方显式确认。
+func assertCreateTargetNew(ctx context.Context, client redis.UniversalClient, key string, edit Edit) error {
+	if edit.Op != "create" || boolValue(edit.ConfirmOverwriteExisting) {
+		return nil
+	}
+	typ, err := client.Type(ctx, key).Result()
 	if err != nil {
 		return wrapTypeError(err)
 	}
-	if !exists {
+	typ = strings.ToLower(typ)
+	if typ == "none" {
+		return nil
+	}
+	requested := ""
+	if edit.Type != nil {
+		requested = *edit.Type
+	}
+	if requested == "string" {
+		return fmt.Errorf("key 已存在（type=%s），继续将整 key 覆盖；确认请传 confirmOverwriteExisting:true", typ)
+	}
+	return fmt.Errorf("key 已存在（type=%s），新数据将写入已有 key；确认请传 confirmOverwriteExisting:true", typ)
+}
+
+// targetHead 是覆盖防线需要的旧值信息：至多 defenseHeadBytes 字节的内容，
+// 以及真实总长度（用于判断是否超过 64KB 而不必整值读取）。
+type targetHead struct {
+	text       string
+	totalBytes int64
+	exists     bool
+}
+
+// defenseHeadBytes 是覆盖防线判定的读取上限，与回传前端的 64KB 阈值一致。
+const defenseHeadBytes = codec.DefaultMaxBytes
+
+// headSlack 多读几个字节，保证按字节截断时能回退到 UTF-8 字符边界。
+const headSlack = utf8.UTFMax
+
+// assertTargetOverwritable 是覆盖写防线：目标旧值若是二进制或被截断的超大值，
+// 必须由调用方显式确认，否则拒绝写入（不能只靠前端禁用）。
+func assertTargetOverwritable(ctx context.Context, client redis.UniversalClient, key string, edit Edit) error {
+	target, err := readTargetBuffer(ctx, client, key, edit)
+	if err != nil {
+		return wrapTypeError(err)
+	}
+	if !target.exists {
 		return nil
 	}
 
-	if !boolValue(edit.ConfirmOverwriteBinary) && !codec.DecodeString(target).Editable {
+	if !boolValue(edit.ConfirmOverwriteBinary) && !codec.DecodeString(target.text).Editable {
 		return errors.New("目标值为非 UTF-8 二进制数据，禁止直接覆盖；确认要覆盖请传 confirmOverwriteBinary:true")
 	}
-	if !boolValue(edit.ConfirmOverwriteBig) && len(target) > codec.DefaultMaxBytes {
+	if !boolValue(edit.ConfirmOverwriteBig) && target.totalBytes > int64(codec.DefaultMaxBytes) {
 		return errors.New("目标值超过 64KB，页面只展示了截断内容，直接覆盖会丢失其余数据；确认要整体覆盖请传 confirmOverwriteBig:true（建议先用 redis-cli 处理）")
 	}
 	return nil
 }
 
-// readTargetBuffer 读取本次写操作会覆盖到的旧值，用于覆盖防线判断。
-// 只有 setString（整个 key）、hset（字段）、lset（下标）有目标旧值；
-// create 按 type 决定目标：string 看整个 key、hash 看字段，list/set/zset 是追加语义，无目标。
-func readTargetBuffer(ctx context.Context, client redis.UniversalClient, key string, edit Edit) (string, bool, error) {
+// readTargetBuffer 读取本次写操作会覆盖到的旧值头部，用于覆盖防线判断。
+// 只有 setString（整个 key）、hset（字段）、lset（下标）、rename（目标 key）
+// 有目标旧值；create 按 type 决定目标：string 看整个 key、hash 看字段，
+// list/set/zset 是追加语义，无目标。
+//
+// 防线读取一律长度优先：string 先 STRLEN 再 GETRANGE，hash 先 HSTRLEN，
+// 超大值只取头部而不是整值，避免为 64KB 以上的值分配双份内存。
+func readTargetBuffer(ctx context.Context, client redis.UniversalClient, key string, edit Edit) (targetHead, error) {
 	switch {
 	case edit.Op == "setString" || (edit.Op == "create" && edit.Type != nil && *edit.Type == "string"):
-		raw, err := client.Get(ctx, key).Result()
-		if errors.Is(err, redis.Nil) {
-			return "", false, nil
-		}
-		return raw, err == nil, err
+		return readStringHead(ctx, client, key, defenseHeadBytes)
 	case edit.Op == "hset" || (edit.Op == "create" && edit.Type != nil && *edit.Type == "hash"):
 		if edit.Field == nil {
-			return "", false, nil
+			return targetHead{}, nil
 		}
-		raw, err := client.HGet(ctx, key, *edit.Field).Result()
-		if errors.Is(err, redis.Nil) {
-			return "", false, nil
-		}
-		return raw, err == nil, err
+		return readHashFieldHead(ctx, client, key, *edit.Field)
 	case edit.Op == "lset" && edit.Index != nil:
 		raw, err := client.LIndex(ctx, key, int64(*edit.Index)).Result()
 		if errors.Is(err, redis.Nil) {
-			return "", false, nil
+			return targetHead{}, nil
 		}
-		return raw, err == nil, err
+		if err != nil {
+			return targetHead{}, err
+		}
+		// LINDEX 没有区间读取，只能整取一次；截断后再交给防线判定。
+		text, _ := codec.Truncate(raw, defenseHeadBytes)
+		return targetHead{text: text, totalBytes: int64(len(raw)), exists: true}, nil
+	case edit.Op == "rename" && edit.NewKey != nil:
+		return readRenameTargetHead(ctx, client, *edit.NewKey)
 	default:
-		return "", false, nil
+		return targetHead{}, nil
+	}
+}
+
+// readStringHead 用 STRLEN + GETRANGE 读取 string 的前 limit 字节。
+// 空字符串与不存在的 key 都用 STRLEN=0 表示，再用 EXISTS 区分。
+func readStringHead(ctx context.Context, client redis.UniversalClient, key string, limit int64) (targetHead, error) {
+	total, err := client.StrLen(ctx, key).Result()
+	if err != nil {
+		return targetHead{}, err
+	}
+	if total == 0 {
+		n, err := client.Exists(ctx, key).Result()
+		if err != nil {
+			return targetHead{}, err
+		}
+		return targetHead{exists: n > 0}, nil
+	}
+	raw, err := client.GetRange(ctx, key, 0, limit+headSlack-1).Result()
+	if err != nil {
+		return targetHead{}, err
+	}
+	text, _ := codec.Truncate(raw, int(limit))
+	return targetHead{text: text, totalBytes: total, exists: true}, nil
+}
+
+// readHashFieldHead 用 HSTRLEN 判断字段长度：超过 64KB 时不再 HGET 整值，
+// 只回长度交给 confirmOverwriteBig 判定。HGET 没有区间读取，小字段整取一次。
+func readHashFieldHead(ctx context.Context, client redis.UniversalClient, key, field string) (targetHead, error) {
+	length, err := client.HStrLen(ctx, key, field).Result()
+	if err != nil {
+		return targetHead{}, err
+	}
+	if length == 0 {
+		exists, err := client.HExists(ctx, key, field).Result()
+		if err != nil {
+			return targetHead{}, err
+		}
+		return targetHead{exists: exists}, nil
+	}
+	if length > int64(codec.DefaultMaxBytes) {
+		return targetHead{totalBytes: length, exists: true}, nil
+	}
+	raw, err := client.HGet(ctx, key, field).Result()
+	if errors.Is(err, redis.Nil) {
+		return targetHead{}, nil
+	}
+	if err != nil {
+		return targetHead{}, err
+	}
+	return targetHead{text: raw, totalBytes: int64(len(raw)), exists: true}, nil
+}
+
+// readRenameTargetHead 对 rename 的目标 key 做与普通写入一致的防线判定：
+// string 走长度优先读取；集合只能用 MEMORY USAGE 估算大小（二进制无法抽样判定）。
+func readRenameTargetHead(ctx context.Context, client redis.UniversalClient, key string) (targetHead, error) {
+	typ, err := client.Type(ctx, key).Result()
+	if err != nil {
+		return targetHead{}, err
+	}
+	switch strings.ToLower(typ) {
+	case "none":
+		return targetHead{}, nil
+	case "string":
+		return readStringHead(ctx, client, key, defenseHeadBytes)
+	default:
+		size, err := client.MemoryUsage(ctx, key).Result()
+		if err != nil {
+			// MEMORY USAGE 不可用时不能可靠判断大小，保守放行（不阻断 rename）。
+			return targetHead{exists: true}, nil
+		}
+		return targetHead{exists: true, totalBytes: size}, nil
 	}
 }
 
@@ -279,19 +395,20 @@ func oldValueFor(ctx context.Context, client redis.UniversalClient, key string, 
 
 	switch op {
 	case "setString":
-		raw, err := client.Get(ctx, key).Result()
-		if err != nil && !errors.Is(err, redis.Nil) {
+		// 只取 4KB 头部，不为超大值整值 GET。
+		head, err := readStringHead(ctx, client, key, SnapshotMaxBytes)
+		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"type": typ, "value": snapshotValue(raw, err == nil)}, nil
+		return map[string]any{"type": typ, "value": snapshotHead(head)}, nil
 	case "hset", "hdel":
 		old := map[string]any{"type": typ, "field": deref(edit.Field)}
 		if edit.Field != nil {
-			raw, err := client.HGet(ctx, key, *edit.Field).Result()
-			if err != nil && !errors.Is(err, redis.Nil) {
+			value, err := hashFieldSnapshot(ctx, client, key, *edit.Field)
+			if err != nil {
 				return nil, err
 			}
-			old["value"] = snapshotValue(raw, err == nil)
+			old["value"] = value
 		}
 		return old, nil
 	case "lset":
@@ -327,17 +444,68 @@ func oldValueFor(ctx context.Context, client redis.UniversalClient, key string, 
 		}
 		return map[string]any{"type": typ, "ttl": ttlSeconds(ttl)}, nil
 	case "rename":
-		exists := int64(0)
-		if edit.NewKey != nil {
-			exists, err = client.Exists(ctx, *edit.NewKey).Result()
-			if err != nil {
-				return nil, err
-			}
-		}
-		return map[string]any{"type": typ, "newExists": exists > 0}, nil
+		return renameOldValue(ctx, client, typ, edit)
 	default:
 		return map[string]any{"type": typ}, nil
 	}
+}
+
+// renameOldValue 记录 rename 的目标 key 状态；目标存在时附带 4KB 快照，
+// 因为 RENAME 会覆盖（销毁）目标 key，审计必须留下它的旧值。
+func renameOldValue(ctx context.Context, client redis.UniversalClient, typ string, edit Edit) (map[string]any, error) {
+	old := map[string]any{"type": typ}
+	if edit.NewKey == nil {
+		return old, nil
+	}
+	targetType, err := client.Type(ctx, *edit.NewKey).Result()
+	if err != nil {
+		return nil, err
+	}
+	targetType = strings.ToLower(targetType)
+	old["newExists"] = targetType != "none"
+	if targetType == "none" {
+		return old, nil
+	}
+	old["targetType"] = targetType
+	if targetType == "string" {
+		head, err := readStringHead(ctx, client, *edit.NewKey, SnapshotMaxBytes)
+		if err != nil {
+			return nil, err
+		}
+		old["targetValue"] = snapshotHead(head)
+		return old, nil
+	}
+	if size, err := client.MemoryUsage(ctx, *edit.NewKey).Result(); err == nil {
+		old["targetBytes"] = size
+	}
+	return old, nil
+}
+
+// hashFieldSnapshot 读取 hash 字段的旧值快照。HGET 没有区间读取，超大字段
+// 只能整取一次后立即截断（单次分配，不存在防线 + 快照双份内存）。
+func hashFieldSnapshot(ctx context.Context, client redis.UniversalClient, key, field string) (any, error) {
+	length, err := client.HStrLen(ctx, key, field).Result()
+	if err != nil {
+		return nil, err
+	}
+	if length == 0 {
+		exists, err := client.HExists(ctx, key, field).Result()
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, nil
+		}
+		return snapshotValue("", true), nil
+	}
+	raw, err := client.HGet(ctx, key, field).Result()
+	if errors.Is(err, redis.Nil) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return snapshotValue(raw, true), nil
 }
 
 // snapshotValue 把旧值截断到 4KB 并判定编码；exists=false 时返回 nil（JSON null）。
@@ -348,6 +516,17 @@ func snapshotValue(raw string, exists bool) any {
 	text, cut := codec.Truncate(raw, SnapshotMaxBytes)
 	decoded := codec.DecodeString(text)
 	decoded.Truncated = cut
+	return decoded
+}
+
+// snapshotHead 由「头部 + 真实长度」拼出快照，避免为超大值再整值读取。
+func snapshotHead(head targetHead) any {
+	if !head.exists {
+		return nil
+	}
+	text, cut := codec.Truncate(head.text, SnapshotMaxBytes)
+	decoded := codec.DecodeString(text)
+	decoded.Truncated = cut || head.totalBytes > int64(len(text))
 	return decoded
 }
 

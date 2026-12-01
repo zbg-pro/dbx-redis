@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/redis/go-redis/v9"
@@ -401,12 +402,12 @@ func TestIntegrationApplyEditCreateOnExistingCollections(t *testing.T) {
 	client := itClient(t)
 	ctx := context.Background()
 
-	// 已有 hash 上 create hash：类型匹配，纯追加，应成功且保留原字段。
+	// 已有 hash 上 create hash：类型匹配，纯追加，确认后应成功且保留原字段。
 	hashKey := itKey(t, client, "edit-create-existing-hash")
 	if err := client.HSet(ctx, hashKey, "f0", "v0").Err(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ApplyEdit(ctx, client, hashKey, Edit{Op: "create", Type: strPtr("hash"), Field: strPtr("f1"), Value: strPtr("v1")}, EditOptions{}); err != nil {
+	if _, err := ApplyEdit(ctx, client, hashKey, Edit{Op: "create", Type: strPtr("hash"), Field: strPtr("f1"), Value: strPtr("v1"), ConfirmOverwriteExisting: boolPtr(true)}, EditOptions{}); err != nil {
 		t.Fatalf("已有 hash 上 create hash 失败：%v", err)
 	}
 	if got, err := client.HGet(ctx, hashKey, "f0").Result(); err != nil || got != "v0" {
@@ -421,7 +422,7 @@ func TestIntegrationApplyEditCreateOnExistingCollections(t *testing.T) {
 	if err := client.SAdd(ctx, setKey, "m0").Err(); err != nil {
 		t.Fatal(err)
 	}
-	result, err := ApplyEdit(ctx, client, setKey, Edit{Op: "create", Type: strPtr("set"), Member: strPtr("m1")}, EditOptions{})
+	result, err := ApplyEdit(ctx, client, setKey, Edit{Op: "create", Type: strPtr("set"), Member: strPtr("m1"), ConfirmOverwriteExisting: boolPtr(true)}, EditOptions{})
 	mustOK(t, result, err)
 	if old := mustOldValue(t, result); old["member"] != "m1" {
 		t.Fatalf("oldValue.member = %v，want m1", old["member"])
@@ -438,7 +439,7 @@ func TestIntegrationApplyEditCreateOnExistingCollections(t *testing.T) {
 	if err := client.RPush(ctx, listKey, "e0").Err(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ApplyEdit(ctx, client, listKey, Edit{Op: "create", Type: strPtr("list"), Value: strPtr("e1")}, EditOptions{}); err != nil {
+	if _, err := ApplyEdit(ctx, client, listKey, Edit{Op: "create", Type: strPtr("list"), Value: strPtr("e1"), ConfirmOverwriteExisting: boolPtr(true)}, EditOptions{}); err != nil {
 		t.Fatalf("已有 list 上 create list 失败：%v", err)
 	}
 	if got, err := client.LRange(ctx, listKey, 0, -1).Result(); err != nil || strings.Join(got, ",") != "e0,e1" {
@@ -450,7 +451,7 @@ func TestIntegrationApplyEditCreateOnExistingCollections(t *testing.T) {
 	if err := client.ZAdd(ctx, zsetKey, redis.Z{Score: 1, Member: "m0"}).Err(); err != nil {
 		t.Fatal(err)
 	}
-	result, err = ApplyEdit(ctx, client, zsetKey, Edit{Op: "create", Type: strPtr("zset"), Member: strPtr("m1"), Score: floatPtr(2)}, EditOptions{})
+	result, err = ApplyEdit(ctx, client, zsetKey, Edit{Op: "create", Type: strPtr("zset"), Member: strPtr("m1"), Score: floatPtr(2), ConfirmOverwriteExisting: boolPtr(true)}, EditOptions{})
 	mustOK(t, result, err)
 	if old := mustOldValue(t, result); old["member"] != "m1" {
 		t.Fatalf("oldValue.member = %v，want m1", old["member"])
@@ -473,9 +474,10 @@ func TestIntegrationApplyEditCreateStringSnapshotsOldValue(t *testing.T) {
 
 	writer, path := itAudit(t)
 	result, err := ApplyEdit(ctx, client, key, Edit{
-		Op:    "create",
-		Type:  strPtr("string"),
-		Value: strPtr("new-text"),
+		Op:                       "create",
+		Type:                     strPtr("string"),
+		Value:                    strPtr("new-text"),
+		ConfirmOverwriteExisting: boolPtr(true),
 	}, EditOptions{Audit: writer})
 	mustOK(t, result, err)
 
@@ -726,6 +728,270 @@ func TestIntegrationApplyEditValueEncodingHex(t *testing.T) {
 	}
 	if n, err := client.Exists(ctx, invalidKey).Result(); err != nil || n != 0 {
 		t.Fatalf("非法 hex 不应写入，EXISTS = %d, %v", n, err)
+	}
+}
+
+// cmdRecorder 记录真正发往 Redis 的命令名，用来证明防线/快照没有整值 GET。
+type cmdRecorder struct {
+	mu   sync.Mutex
+	cmds []string
+}
+
+func (r *cmdRecorder) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (r *cmdRecorder) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		r.mu.Lock()
+		r.cmds = append(r.cmds, strings.ToLower(cmd.Name()))
+		r.mu.Unlock()
+		return next(ctx, cmd)
+	}
+}
+
+func (r *cmdRecorder) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func (r *cmdRecorder) reset() {
+	r.mu.Lock()
+	r.cmds = nil
+	r.mu.Unlock()
+}
+
+func (r *cmdRecorder) has(name string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, cmd := range r.cmds {
+		if cmd == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *cmdRecorder) list() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.cmds...)
+}
+
+func recordCommands(t *testing.T, client *redis.Client) *cmdRecorder {
+	t.Helper()
+	recorder := &cmdRecorder{}
+	client.AddHook(recorder)
+	return recorder
+}
+
+// mustDecoded 断言 v 是 codec.Decoded 并返回。
+func mustDecoded(t *testing.T, v any) codec.Decoded {
+	t.Helper()
+	d, ok := v.(codec.Decoded)
+	if !ok {
+		t.Fatalf("快照类型 = %T，want codec.Decoded", v)
+	}
+	return d
+}
+
+// 超大 string 的覆盖防线与快照都必须走 STRLEN/GETRANGE，不能整值 GET。
+func TestIntegrationApplyEditBigStringAvoidsFullGet(t *testing.T) {
+	client := itClient(t)
+	ctx := context.Background()
+	key := itKey(t, client, "edit-big-noget")
+	big := strings.Repeat("x", 100*1024)
+	if err := client.Set(ctx, key, big, 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	recorder := recordCommands(t, client)
+	_, err := ApplyEdit(ctx, client, key, Edit{Op: "setString", Value: strPtr("short")}, EditOptions{})
+	if err == nil || !strings.Contains(err.Error(), "64KB") {
+		t.Fatalf("超大值覆盖错误 = %v，want 含「64KB」", err)
+	}
+	if recorder.has("get") {
+		t.Fatalf("防线阶段不应整值 GET，实际命令：%v", recorder.list())
+	}
+	if !recorder.has("strlen") || !recorder.has("getrange") {
+		t.Fatalf("防线阶段应使用 STRLEN/GETRANGE，实际命令：%v", recorder.list())
+	}
+	if length, err := client.StrLen(ctx, key).Result(); err != nil || length != int64(len(big)) {
+		t.Fatalf("被拒绝后 STRLEN = %d, %v，want %d", length, err, len(big))
+	}
+
+	recorder.reset()
+	result, err := ApplyEdit(ctx, client, key, Edit{
+		Op:                  "setString",
+		Value:               strPtr("short"),
+		ConfirmOverwriteBig: boolPtr(true),
+	}, EditOptions{})
+	mustOK(t, result, err)
+	snapshot := mustSnapshot(t, mustOldValue(t, result))
+	if !snapshot.Truncated {
+		t.Fatalf("oldValue.value.truncated = false，want true")
+	}
+	if snapshot.Text == nil || len(*snapshot.Text) != 4096 {
+		t.Fatalf("oldValue.value 长度 = %v，want 4096", snapshot.Text)
+	}
+	if recorder.has("get") {
+		t.Fatalf("快照阶段不应整值 GET，实际命令：%v", recorder.list())
+	}
+	if !recorder.has("getrange") {
+		t.Fatalf("快照阶段应使用 GETRANGE，实际命令：%v", recorder.list())
+	}
+}
+
+// 超大 hash field 的防线只用 HSTRLEN 判长度，不读取整值。
+func TestIntegrationApplyEditBigHashFieldUsesStrLen(t *testing.T) {
+	client := itClient(t)
+	ctx := context.Background()
+	key := itKey(t, client, "edit-big-hash")
+	if err := client.HSet(ctx, key, "f", strings.Repeat("h", 100*1024)).Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	recorder := recordCommands(t, client)
+	_, err := ApplyEdit(ctx, client, key, Edit{Op: "hset", Field: strPtr("f"), Value: strPtr("v")}, EditOptions{})
+	if err == nil || !strings.Contains(err.Error(), "64KB") {
+		t.Fatalf("超大 hash 字段覆盖错误 = %v，want 含「64KB」", err)
+	}
+	if recorder.has("hget") {
+		t.Fatalf("防线阶段不应整值 HGET，实际命令：%v", recorder.list())
+	}
+	if !recorder.has("hstrlen") {
+		t.Fatalf("防线阶段应使用 HSTRLEN，实际命令：%v", recorder.list())
+	}
+
+	result, err := ApplyEdit(ctx, client, key, Edit{
+		Op:                  "hset",
+		Field:               strPtr("f"),
+		Value:               strPtr("v"),
+		ConfirmOverwriteBig: boolPtr(true),
+	}, EditOptions{})
+	mustOK(t, result, err)
+	snapshot := mustSnapshot(t, mustOldValue(t, result))
+	if !snapshot.Truncated || snapshot.Text == nil || len(*snapshot.Text) != 4096 {
+		t.Fatalf("hash 旧值快照 = %+v，want 4096 字节截断", snapshot)
+	}
+}
+
+// rename 覆盖目标 key 时同样要过二进制/超大防线，并把目标旧值写进快照。
+func TestIntegrationApplyEditRenameProtectsTarget(t *testing.T) {
+	client := itClient(t)
+	ctx := context.Background()
+	binary := string([]byte{0x0a, 0xff})
+
+	oldKey := itKey(t, client, "edit-rename-guard-old")
+	binTarget := itKey(t, client, "edit-rename-guard-bin")
+	if err := client.Set(ctx, oldKey, "v", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Set(ctx, binTarget, binary, 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := ApplyEdit(ctx, client, oldKey, Edit{Op: "rename", NewKey: strPtr(binTarget)}, EditOptions{})
+	if err == nil || !strings.Contains(err.Error(), "二进制") {
+		t.Fatalf("rename 覆盖二进制目标错误 = %v，want 含「二进制」", err)
+	}
+	if got, gerr := client.Get(ctx, binTarget).Result(); gerr != nil || got != binary {
+		t.Fatalf("被拒绝后目标值 = %q, %v，want 二进制原值", got, gerr)
+	}
+
+	result, err := ApplyEdit(ctx, client, oldKey, Edit{
+		Op:                     "rename",
+		NewKey:                 strPtr(binTarget),
+		ConfirmOverwriteBinary: boolPtr(true),
+	}, EditOptions{})
+	mustOK(t, result, err)
+	old := mustOldValue(t, result)
+	if old["newExists"] != true || old["targetType"] != "string" {
+		t.Fatalf("oldValue = %v，want newExists=true targetType=string", old)
+	}
+	targetSnapshot := mustDecoded(t, old["targetValue"])
+	if targetSnapshot.Editable || targetSnapshot.Hex == nil || *targetSnapshot.Hex != "0aff" {
+		t.Fatalf("targetValue = %+v，want hex 0aff 只读", targetSnapshot)
+	}
+
+	// 超大文本目标：未确认拒绝，确认后放行且快照 4KB 截断。
+	bigOld := itKey(t, client, "edit-rename-guard-big-old")
+	bigTarget := itKey(t, client, "edit-rename-guard-big")
+	if err := client.Set(ctx, bigOld, "v", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Set(ctx, bigTarget, strings.Repeat("b", 100*1024), 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ApplyEdit(ctx, client, bigOld, Edit{Op: "rename", NewKey: strPtr(bigTarget)}, EditOptions{})
+	if err == nil || !strings.Contains(err.Error(), "64KB") {
+		t.Fatalf("rename 覆盖超大目标错误 = %v，want 含「64KB」", err)
+	}
+	result, err = ApplyEdit(ctx, client, bigOld, Edit{
+		Op:                  "rename",
+		NewKey:              strPtr(bigTarget),
+		ConfirmOverwriteBig: boolPtr(true),
+	}, EditOptions{})
+	mustOK(t, result, err)
+	targetSnapshot = mustDecoded(t, mustOldValue(t, result)["targetValue"])
+	if !targetSnapshot.Truncated || targetSnapshot.Text == nil || len(*targetSnapshot.Text) != 4096 {
+		t.Fatalf("targetValue = %+v，want 4096 字节截断", targetSnapshot)
+	}
+}
+
+// create 命中已存在的 key 时必须显式确认，避免静默整 key 覆盖。
+func TestIntegrationApplyEditCreateOnExistingNeedsConfirmation(t *testing.T) {
+	client := itClient(t)
+	ctx := context.Background()
+	key := itKey(t, client, "edit-create-existing-guard")
+	if err := client.Set(ctx, key, "old-text", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := ApplyEdit(ctx, client, key, Edit{Op: "create", Type: strPtr("string"), Value: strPtr("new-text")}, EditOptions{})
+	if err == nil || !strings.Contains(err.Error(), "已存在") || !strings.Contains(err.Error(), "confirmOverwriteExisting") {
+		t.Fatalf("create 覆盖已存在 key 错误 = %v，want 含「已存在」与 confirmOverwriteExisting", err)
+	}
+	if got, gerr := client.Get(ctx, key).Result(); gerr != nil || got != "old-text" {
+		t.Fatalf("被拒绝后原值 = %q, %v，want old-text", got, gerr)
+	}
+
+	if _, err := ApplyEdit(ctx, client, key, Edit{
+		Op:                       "create",
+		Type:                     strPtr("string"),
+		Value:                    strPtr("new-text"),
+		ConfirmOverwriteExisting: boolPtr(true),
+	}, EditOptions{}); err != nil {
+		t.Fatalf("确认后 create 失败：%v", err)
+	}
+	if got, gerr := client.Get(ctx, key).Result(); gerr != nil || got != "new-text" {
+		t.Fatalf("确认后 GET = %q, %v，want new-text", got, gerr)
+	}
+
+	// 集合也是同一语义：存在即需确认，确认后按原有追加/修改语义执行。
+	hashKey := itKey(t, client, "edit-create-existing-guard-hash")
+	if err := client.HSet(ctx, hashKey, "f0", "v0").Err(); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ApplyEdit(ctx, client, hashKey, Edit{
+		Op: "create", Type: strPtr("hash"), Field: strPtr("f1"), Value: strPtr("v1"),
+	}, EditOptions{})
+	if err == nil || !strings.Contains(err.Error(), "confirmOverwriteExisting") {
+		t.Fatalf("已有 hash 上 create 错误 = %v，want 需确认", err)
+	}
+	if _, err := ApplyEdit(ctx, client, hashKey, Edit{
+		Op: "create", Type: strPtr("hash"), Field: strPtr("f1"), Value: strPtr("v1"),
+		ConfirmOverwriteExisting: boolPtr(true),
+	}, EditOptions{}); err != nil {
+		t.Fatalf("确认后 create hash 失败：%v", err)
+	}
+	if got, gerr := client.HGet(ctx, hashKey, "f0").Result(); gerr != nil || got != "v0" {
+		t.Fatalf("确认后原字段 f0 = %q, %v，want v0", got, gerr)
+	}
+
+	// 新 key 不需要确认。
+	newKey := itKey(t, client, "edit-create-new-guard")
+	if _, err := ApplyEdit(ctx, client, newKey, Edit{
+		Op: "create", Type: strPtr("string"), Value: strPtr("v"),
+	}, EditOptions{}); err != nil {
+		t.Fatalf("新 key create 不应要求确认：%v", err)
 	}
 }
 

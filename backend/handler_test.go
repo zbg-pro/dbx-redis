@@ -21,6 +21,7 @@ import (
 	"github.com/zbg-pro/dbx-redis/internal/config"
 	"github.com/zbg-pro/dbx-redis/internal/rediscli"
 	"github.com/zbg-pro/dbx-redis/internal/scanner"
+	"github.com/zbg-pro/dbx-redis/internal/topology"
 )
 
 // itRedisAddr 是集成用例使用的本地 redis；与仓库其它 REDIS_IT 用例保持一致。
@@ -608,6 +609,31 @@ func TestClampScanCount(t *testing.T) {
 		if got := clampScanCount(c.in); got != c.want {
 			t.Fatalf("clampScanCount(%d) 期望 %d，实际 %d", c.in, c.want, got)
 		}
+	}
+}
+
+// TestNodeClientsKeepsRealConnectError 断言集群节点建连失败时，scanner 拿到的是
+// 真实错误而不是统一的「连接不可达」。
+func TestNodeClientsKeepsRealConnectError(t *testing.T) {
+	handler, _ := newTestHandler(t)
+	conn := config.Connection{ID: "c-dead-node", Host: "127.0.0.1", Port: 1, Cluster: true}
+	nodes := []topology.Node{{Host: "127.0.0.1", Port: 1}}
+
+	clients := handler.nodeClients(context.Background(), conn, nil, nodes)
+	key := scanner.NodeKey(nodes[0])
+	node, ok := clients[key]
+	if !ok || node == nil {
+		t.Fatalf("建连失败也必须注册 node scanner，实际 %#v", clients)
+	}
+	_, _, err := node.Scan(context.Background(), 0, "*", 10)
+	if err == nil {
+		t.Fatal("Scan 应返回建连错误")
+	}
+	if !strings.Contains(err.Error(), "node 连接失败") {
+		t.Fatalf("Scan 错误 = %v，want 含「node 连接失败」", err)
+	}
+	if strings.Contains(err.Error(), "连接不可达，未建立连接") {
+		t.Fatalf("Scan 错误 = %v，不应退化为通用「连接不可达」", err)
 	}
 }
 

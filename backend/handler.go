@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"path/filepath"
 	"strconv"
@@ -440,8 +441,9 @@ func (h *Handler) nodeClients(ctx context.Context, conn config.Connection, clien
 		nodeConn.Port = node.Port
 		nodeClient, err := h.registry.Get(ctx, nodeConn)
 		if err != nil {
-			// 交给 scanner 记为节点错误，其它主节点继续扫描。
-			clients[key] = nil
+			// 建连失败也要注册一个总是返回真实错误的 scanner：
+			// 既让 scanner 记为节点错误（其它主节点继续扫描），又保留失败原因。
+			clients[key] = failedNodeScanner{err: err}
 			continue
 		}
 		clients[key] = redisNodeScanner{client: nodeClient}
@@ -456,6 +458,16 @@ type redisNodeScanner struct {
 
 func (s redisNodeScanner) Scan(ctx context.Context, cursor uint64, match string, count int64) ([]string, uint64, error) {
 	return s.client.Scan(ctx, cursor, match, count).Result()
+}
+
+// failedNodeScanner 是节点建连失败时的占位实现：Scan 总是返回包装后的真实
+// 建连错误，让 scanner 记录的 NodeError 带着原因，而不是统一的「连接不可达」。
+type failedNodeScanner struct {
+	err error
+}
+
+func (s failedNodeScanner) Scan(context.Context, uint64, string, int64) ([]string, uint64, error) {
+	return nil, 0, fmt.Errorf("node 连接失败：%w", s.err)
 }
 
 // enrichKeys 给扫描结果补上 type/ttl（与 Web 版一致，前端 key 列表直接展示）。
