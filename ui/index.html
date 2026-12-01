@@ -41,6 +41,19 @@
         </select>
         <button id="btnRefresh">刷新</button>
       </div>
+      <div class="scan-config">
+        <label class="scan-field" title="每轮 SCAN 遍历的 key 数，越大扫得越快、单轮响应越大">
+          <span>单轮 COUNT</span>
+          <input id="scanCountInput" type="number" min="100" max="50000" step="100" value="5000" />
+          <span class="scan-hint">每轮 SCAN 遍历的 key 数，越大扫得越快、单轮响应越大</span>
+        </label>
+        <label class="scan-field" title="单次请求内每节点的扫描轮数预算">
+          <span>每页轮数</span>
+          <input id="roundsInput" type="number" min="1" max="500" step="1" value="100" />
+          <span class="scan-hint">单次请求内每节点的扫描轮数预算</span>
+        </label>
+        <span id="scanEffective" class="scan-effective muted">当前生效：—</span>
+      </div>
       <div id="scanErrors" class="scan-errors" hidden></div>
       <div class="table-wrap">
         <table id="keyTable">

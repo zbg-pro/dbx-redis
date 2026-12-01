@@ -349,3 +349,47 @@ tbody tr.disabled { cursor: default; }
 tbody tr.disabled td { color: var(--muted); }
 tbody tr.disabled:hover td { background: transparent; }
 
+/* 扫描配置（单轮 COUNT / 每页轮数 / 当前生效回显） */
+.scan-config {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 6px 24px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.scan-field {
+  display: grid;
+  grid-template-columns: auto auto;
+  align-items: center;
+  gap: 2px 8px;
+  color: var(--muted);
+}
+
+.scan-field input {
+  width: 100px;
+  padding: 3px 6px;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.scan-hint {
+  grid-column: 1 / -1;
+  color: var(--muted);
+  font-size: 11px;
+  opacity: 0.85;
+}
+
+.scan-effective {
+  margin-left: auto;
+  font-size: 12px;
+  white-space: nowrap;
+  line-height: 26px;
+}
+
+@media (max-width: 760px) {
+  .scan-effective { margin-left: 0; }
+}
+

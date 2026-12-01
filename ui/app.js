@@ -17,8 +17,14 @@
   const rpcReady = bridge.available;
 
   const CACHE_KEY = 'connections';
+  const SCAN_SETTINGS_KEY = 'scanSettings';
   const LONG_TIMEOUT = 180000;
   const LAST_CONN_KEY = 'redisClient.lastConnId';
+
+  // 与 sidecar 的 clamp 规则保持一致：<=0 回落默认值，超出区间夹到边界。
+  const SCAN_DEFAULTS = { scanCount: 5000, rounds: 100 };
+  const SCAN_MIN = { scanCount: 100, rounds: 1 };
+  const SCAN_MAX = { scanCount: 50000, rounds: 500 };
 
   const state = {
     connections: [],
@@ -32,6 +38,8 @@
     detail: null,
     editingConnId: null,
     auditPath: '',
+    scanSettings: { ...SCAN_DEFAULTS },
+    appliedScan: { ...SCAN_DEFAULTS },
   };
 
   // ---------- 连接缓存（host.storage 副本，不权威；权威是 sidecar 的 connections.json） ----------
@@ -135,6 +143,82 @@
     if (!btn) return;
     btn.hidden = !(state.connections.length === 0 && cached.length > 0);
     btn.textContent = `从浏览器缓存恢复连接（${cached.length}）`;
+  }
+
+  // ---------- 扫描配置（host.storage 持久化，服务端回显为准） ----------
+
+  function clampScanValue(name, value) {
+    const n = Math.round(Number(value));
+    if (!Number.isFinite(n) || n <= 0) return SCAN_DEFAULTS[name];
+    if (n < SCAN_MIN[name]) return SCAN_MIN[name];
+    if (n > SCAN_MAX[name]) return SCAN_MAX[name];
+    return n;
+  }
+
+  function normalizeScanSettings(raw) {
+    let value = raw;
+    if (typeof value === 'string') {
+      try {
+        value = JSON.parse(value);
+      } catch {
+        value = null;
+      }
+    }
+    const source = value && typeof value === 'object' ? value : {};
+    return {
+      scanCount: clampScanValue('scanCount', source.scanCount),
+      rounds: clampScanValue('rounds', source.rounds),
+    };
+  }
+
+  function applyScanInputs(settings) {
+    $('scanCountInput').value = String(settings.scanCount);
+    $('roundsInput').value = String(settings.rounds);
+  }
+
+  async function loadScanSettings() {
+    let raw = null;
+    try {
+      raw = await storageGet(SCAN_SETTINGS_KEY);
+    } catch (err) {
+      console.warn('[dbx-redis] 读取扫描配置失败，使用默认值：', err);
+    }
+    state.scanSettings = normalizeScanSettings(raw);
+    applyScanInputs(state.scanSettings);
+  }
+
+  // 读取输入框并按 sidecar 规则 clamp，越界值立即回显到输入框。
+  function readScanSettingsInputs() {
+    state.scanSettings = {
+      scanCount: clampScanValue('scanCount', $('scanCountInput').value),
+      rounds: clampScanValue('rounds', $('roundsInput').value),
+    };
+    applyScanInputs(state.scanSettings);
+    return state.scanSettings;
+  }
+
+  async function persistScanSettings() {
+    try {
+      await storageSet(SCAN_SETTINGS_KEY, JSON.stringify(state.scanSettings));
+    } catch (err) {
+      console.warn('[dbx-redis] 保存扫描配置失败：', err);
+    }
+  }
+
+  async function onScanSettingsChanged() {
+    readScanSettingsInputs();
+    await persistScanSettings();
+  }
+
+  // redis/keys 响应带回服务端实际生效的 scanCount/rounds（已 clamp），以此为准回显。
+  function applyEffectiveScan(page) {
+    const scanCount = Number(page && page.scanCount);
+    const rounds = Number(page && page.rounds);
+    if (!Number.isFinite(scanCount) || scanCount <= 0) return;
+    if (!Number.isFinite(rounds) || rounds <= 0) return;
+    state.scanSettings = { scanCount, rounds };
+    applyScanInputs(state.scanSettings);
+    $('scanEffective').textContent = `当前生效：COUNT=${scanCount} · 轮数=${rounds}`;
   }
 
   // ---------- 工具 ----------
@@ -273,6 +357,9 @@
 
   async function refreshBrowse() {
     if (!requireConn()) return;
+    // 扫描配置只在点「刷新」时生效，避免改输入框就影响正在进行的翻页。
+    state.appliedScan = { ...readScanSettingsInputs() };
+    await persistScanSettings();
     state.history = [];
     state.historyIndex = -1;
     state.sessionId = null;
@@ -327,11 +414,13 @@
     const collectOnly = Boolean(options.collectOnly);
     const pattern = $('patternInput').value.trim();
     const count = Number($('countSelect').value) || 50;
-    const params = { connId: state.connId, count };
+    const scan = state.appliedScan;
+    const params = { connId: state.connId, count, scanCount: scan.scanCount, rounds: scan.rounds };
     if (pattern) params.pattern = pattern;
     if (state.sessionId) params.sessionId = state.sessionId;
 
     const page = await rpc('redis/keys', params, { timeoutMs: LONG_TIMEOUT });
+    applyEffectiveScan(page);
     state.sessionId = page.sessionId;
     state.sessionDone = page.done;
     if (!collectOnly && (page.keys.length > 0 || page.done)) {
@@ -1036,6 +1125,8 @@
       if (e.key === 'Enter') refreshBrowse();
     });
     $('countSelect').addEventListener('change', refreshBrowse);
+    $('scanCountInput').addEventListener('change', onScanSettingsChanged);
+    $('roundsInput').addEventListener('change', onScanSettingsChanged);
     $('btnCancelConn').addEventListener('click', () => {
       $('connModal').hidden = true;
     });
@@ -1080,6 +1171,7 @@
 
   async function init() {
     bind();
+    await loadScanSettings();
     if (!rpcReady) {
       showEnvBanner(
         '未检测到 DBX 宿主（window.dbxPlugin 不存在）：页面只能展示界面，无法读取连接或访问 Redis。请在 DBX 中通过插件工作台打开本插件。'
