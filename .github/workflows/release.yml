@@ -31,7 +31,8 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version-file: backend/go.mod
+          # 与本地打包工具链一致，保证 .dbxp 二进制可复现（sha256 参与商店签名校验）。
+          go-version: "1.27.4"
           cache-dependency-path: backend/go.sum
 
       - uses: actions/setup-node@v4
@@ -43,6 +44,7 @@ jobs:
         run: go test ./...
 
       # 先独立编译一次，验证源码可产出该平台的可执行文件（CLI 打包时会再构建一次到 bin/<target>/）。
+      # GOFLAGS 关掉 vcs 打戳：否则工作区是否 dirty 会改变二进制字节，产物 sha 不稳定。
       - name: Build sidecar
         working-directory: backend
         shell: bash
@@ -50,12 +52,15 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
+          GOFLAGS: "-buildvcs=false"
         run: |
           go build -trimpath -ldflags "-s -w" -o "../bin/redis-sidecar${{ matrix.exe }}" .
           ls -l "../bin/redis-sidecar${{ matrix.exe }}"
 
       - name: Package
         shell: bash
+        env:
+          GOFLAGS: "-buildvcs=false"
         run: |
           set -euo pipefail
           ID=$(node -p "require('./manifest.json').id")
@@ -112,12 +117,18 @@ jobs:
 
       # release-candidates.json 是 DBX Store 自动同步器读取的聚合文件；
       # candidates/<plugin-id>.json 是手动提 PR 时使用的候选元数据。
+      # 规则对齐 dbx-store 的 scripts/sync-release-candidate.mjs：相对 icon 转成
+      # 版本化 raw URL，source 用版本化 tree URL（商店校验要求 HTTP(S) 且版本可寻址）。
       - name: Generate candidate metadata
         run: |
           set -euo pipefail
           node -e '
             const fs = require("fs");
             const manifest = require("./manifest.json");
+            const store = JSON.parse(fs.readFileSync(".dbx-store.json", "utf8"));
+            const repo = process.env.GITHUB_REPOSITORY;
+            const tag = process.env.GITHUB_REF_NAME;
+            const rawBase = `https://raw.githubusercontent.com/${repo}/${tag}/`;
             const artifacts = fs.readdirSync("artifacts")
               .filter((f) => f.endsWith(".artifact.json"))
               .map((f) => JSON.parse(fs.readFileSync("artifacts/" + f, "utf8")))
@@ -133,17 +144,22 @@ jobs:
             };
             fs.writeFileSync("artifacts/release-candidates.json",
               JSON.stringify({ plugin: identity, artifacts: targets }, null, 2) + "\n");
-            const store = JSON.parse(fs.readFileSync(".dbx-store.json", "utf8"));
+            const icon = typeof store.icon === "string" && !/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(store.icon)
+              ? rawBase + store.icon.replace(/^\/+/, "")
+              : store.icon;
             const candidate = {
               schemaVersion: 1,
               id: identity.id,
               publisher: identity.publisher,
               version: identity.version,
               ...store,
+              icon,
+              source: `https://github.com/${repo}/tree/${tag}`,
               targets,
             };
             fs.writeFileSync(`artifacts/${identity.id}.json`, JSON.stringify(candidate, null, 2) + "\n");
             console.log(fs.readFileSync("artifacts/release-candidates.json", "utf8"));
+            console.log(fs.readFileSync(`artifacts/${identity.id}.json`, "utf8"));
           '
 
       - name: Create or update GitHub Release

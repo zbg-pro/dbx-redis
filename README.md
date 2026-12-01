@@ -110,6 +110,20 @@ npx -y @dbx-app/plugin-cli package .
 3. 提审：向 [`t8y2/dbx-store`](https://github.com/t8y2/dbx-store) 的 `main` 提 PR，带 `publishers/zbg-pro.json` 与 `candidates/pro.zbg.dbx-redis.json`（仓库内同名文件可直接复制，`targets` 用 Release 里生成的为准）。
 4. 审核通过后由 DBX Store 用官方密钥签名，签名后的包才是可安装的正式版本。
 
+CI 固定 `go-version: 1.27.4` 与 `GOFLAGS=-buildvcs=false` 是为了让产物字节稳定；但 `dbx-plugin package` 会把内置 SDK 的绝对路径写进二进制，跨机器仍可能不同，所以提审用的 `sha256`/`size` 一律以 Release 附件里的 `release-candidates.json` 为准（本仓库 `candidates/` 里的值是本地参考值）。
+
+## 提审材料（PR 模板要点）
+
+向 `t8y2/dbx-store` 提的 PR 需要按模板说明下面五块内容，本插件对应的答案是：
+
+- **能力（capabilities）**：一个沙箱 workbench（`pro.zbg.dbx-redis.workbench`）+ 一个原生 Go sidecar；不注册 connection-provider，不执行宿主查询，不读写插件之外的任何文件。
+- **权限（permissions）**：只要 `host.storage`（存连接配置的前端缓存副本）与 `host.workbench`（渲染 workbench）。不要 `host.filesystem`（CA 由用户填路径、sidecar 直接读）、不要 `host.ai`、不要 `host.network:*`。
+- **数据访问**：连接配置（含密码）由 sidecar 写到 `DBX_PLUGIN_DATA_DIR/connections.json`（0600），`host.storage` 只存同一份的缓存副本用于恢复；写操作（string/hash/list/set/zset 编辑、TTL、rename、unlink、新建 key）逐条追加到 `DBX_PLUGIN_DATA_DIR/audit.log`（JSONL，含 UTC 时间、连接、key、命令）。除此之外不采集、不上报任何数据。
+- **网络访问**：只直连用户自己配置的 Redis / Redis Cluster 地址（默认 6379/7001 等，TLS 可选），不做任何外部服务、遥测、更新检查或第三方 API 调用。
+- **原生 sidecar 行为**：单文件 Go 二进制，stdio JSON-RPC 2.0（JSONL），**不监听端口**（不 accept 连接），以 DBX 当前用户权限运行，只读写 `DBX_PLUGIN_DATA_DIR` 下的两个文件；源码到二进制可由 CI（`.github/workflows/release.yml`）复现构建，产物不入库。
+
+也可参考仓库内的 `candidates/README.md`（sha/size 取数规则）与 `publishers/zbg-pro.json`。
+
 ## 许可
 
 Apache-2.0，见 [LICENSE](LICENSE)。

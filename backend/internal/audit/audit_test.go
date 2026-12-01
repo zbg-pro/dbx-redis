@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -80,6 +81,10 @@ func TestWriterRecordAppendsLines(t *testing.T) {
 }
 
 func TestWriterRecordFailsWhenDirectoryUnwritable(t *testing.T) {
+	// Windows 没有 POSIX 目录权限语义（Chmod 只切只读属性，不影响目录内新建文件），跳过。
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 无法用目录权限模拟不可写，跳过")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("root 无视目录权限，跳过")
 	}
@@ -109,15 +114,18 @@ func TestWriterRecordCreatesNestedDirectory(t *testing.T) {
 	if !dirInfo.IsDir() {
 		t.Fatalf("%s 不是目录", filepath.Dir(path))
 	}
-	if got := dirInfo.Mode().Perm(); got != 0o700 {
-		t.Fatalf("审计目录权限 = %o，want 700", got)
-	}
 	fileInfo, err := os.Stat(path)
 	if err != nil {
 		t.Fatalf("审计文件未创建：%v", err)
 	}
-	if got := fileInfo.Mode().Perm(); got != 0o600 {
-		t.Fatalf("审计文件权限 = %o，want 600", got)
+	// Windows 以只读属性模拟权限，Mode().Perm() 恒为 0666/0777，跳过 POSIX 位断言。
+	if runtime.GOOS != "windows" {
+		if got := dirInfo.Mode().Perm(); got != 0o700 {
+			t.Fatalf("审计目录权限 = %o，want 700", got)
+		}
+		if got := fileInfo.Mode().Perm(); got != 0o600 {
+			t.Fatalf("审计文件权限 = %o，want 600", got)
+		}
 	}
 	if rows := readRows(t, path); len(rows) != 1 {
 		t.Fatalf("行数 = %d，want 1", len(rows))

@@ -22,8 +22,8 @@
     {
       "target": "darwin-arm64",
       "url": "https://github.com/zbg-pro/dbx-redis/releases/download/v0.1.0/pro.zbg.dbx-redis-0.1.0-darwin-arm64.dbxp",
-      "sha256": "a5322109408ffe82713f46fd2d080f9304495d89843122a2d9ead655aa4ad140",
-      "size": 7065439
+      "sha256": "c09b9b4c09a57adbd59ee1b25d68b7ab7e79d5e2808bc53ca4c48e6a4251e58a",
+      "size": 7065188
     }
   ]
 }

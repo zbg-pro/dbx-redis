@@ -3,8 +3,20 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
+
+// skipOnWindowsForPerm 判断是否应跳过 POSIX 权限位断言：
+// Windows 只用只读属性模拟权限，os.Stat().Mode().Perm() 恒为 0666/0777。
+func skipOnWindowsForPerm(t *testing.T) bool {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Log("Windows 以属性模拟权限，无法断言 POSIX 位，跳过权限断言")
+		return true
+	}
+	return false
+}
 
 func newTestStore(t *testing.T) (*Store, string) {
 	t.Helper()
@@ -33,16 +45,17 @@ func TestSaveGeneratesIDAndWritesFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat %s: %v", path, err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("file mode = %04o, want 0600", perm)
-	}
-
 	dirInfo, err := os.Stat(filepath.Dir(path))
 	if err != nil {
 		t.Fatalf("stat %s: %v", filepath.Dir(path), err)
 	}
-	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
-		t.Fatalf("dir mode = %04o, want 0700", perm)
+	if !skipOnWindowsForPerm(t) {
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("file mode = %04o, want 0600", perm)
+		}
+		if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("dir mode = %04o, want 0700", perm)
+		}
 	}
 }
 

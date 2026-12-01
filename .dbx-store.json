@@ -4,7 +4,6 @@
   "icon": "assets/plugin.svg",
   "tags": ["redis", "database", "tls"],
   "permissions": ["host.storage", "host.workbench"],
-  "source": "https://github.com/zbg-pro/dbx-redis",
   "homepage": "https://github.com/zbg-pro/dbx-redis",
   "license": "Apache-2.0",
   "releaseNotes": "首个版本：多连接管理、私有 CA 的 TLS（可跳过 hostname 校验）、集群拓扑发现、SCAN 翻页与稀疏 pattern 连续扫描、五类型编辑（确认 + 本地审计）、二进制/大值只读。",
