@@ -541,6 +541,76 @@ func TestRedisConnectionObjectParams(t *testing.T) {
 	}
 }
 
+// TestRedisKeysScanCountClampEchoed 断言 scanCount 传入生效、非法值夹到边界，
+// 并在响应里回显当前生效的 scanCount/rounds（供前端展示"当前配置"）。
+func TestRedisKeysScanCountClampEchoed(t *testing.T) {
+	it := redisIT(t)
+	ctx := context.Background()
+	key := "dbx:it:scancount"
+	if err := it.Set(ctx, key, "v", 0).Err(); err != nil {
+		t.Fatalf("写入测试 key 失败：%v", err)
+	}
+	t.Cleanup(func() { it.Del(context.Background(), key) })
+
+	handler, _ := newTestHandler(t)
+	client := startServer(t, handler)
+	connID := saveLocalConnection(t, client)
+
+	cases := []struct {
+		name       string
+		scanCount  int64
+		rounds     int
+		wantScan   float64
+		wantRounds float64
+	}{
+		{"explicit", 2000, 50, 2000, 50},
+		{"zero-defaults", 0, 0, 5000, 100},
+		{"below-min", 50, 0, 100, 100},
+		{"above-max", 999999, 9999, 50000, 500},
+	}
+	for i, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			result := resultOf(t, client.call(t, i+1, "redis/keys", map[string]any{
+				"connId":    connID,
+				"pattern":   key,
+				"count":     10,
+				"scanCount": c.scanCount,
+				"rounds":    c.rounds,
+			}))
+			if result["scanCount"] != c.wantScan {
+				t.Fatalf("scanCount 期望回显 %v，实际 %v", c.wantScan, result["scanCount"])
+			}
+			if result["rounds"] != c.wantRounds {
+				t.Fatalf("rounds 期望回显 %v，实际 %v", c.wantRounds, result["rounds"])
+			}
+		})
+	}
+}
+
+// TestClampScanCount 锁定 scanCount 的回落与上下限（不依赖 redis）。
+func TestClampScanCount(t *testing.T) {
+	cases := []struct {
+		in   int64
+		want int64
+	}{
+		{0, 5000},
+		{-5, 5000},
+		{50, 100},
+		{99, 100},
+		{100, 100},
+		{2000, 2000},
+		{5000, 5000},
+		{50000, 50000},
+		{50001, 50000},
+		{999999, 50000},
+	}
+	for _, c := range cases {
+		if got := clampScanCount(c.in); got != c.want {
+			t.Fatalf("clampScanCount(%d) 期望 %d，实际 %d", c.in, c.want, got)
+		}
+	}
+}
+
 // TestRedisTestKeyAndEdit 覆盖 redis/test、redis/key、redis/edit 的端到端接线
 // （含写操作 audit 留痕）。
 func TestRedisTestKeyAndEdit(t *testing.T) {

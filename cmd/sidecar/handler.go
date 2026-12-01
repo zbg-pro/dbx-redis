@@ -30,6 +30,8 @@ const (
 	defaultPageCount = 50
 	maxPageCount     = 500
 	maxPageRounds    = 500
+	minScanCount     = 100
+	maxScanCount     = 50000
 )
 
 // clusterHint 与 Web 版一致：单机模式连到集群节点时提示勾选集群模式。
@@ -206,6 +208,7 @@ type keysParams struct {
 	SessionID  string             `json:"sessionId"`
 	Count      int                `json:"count"`
 	Rounds     int                `json:"rounds"`
+	ScanCount  int64              `json:"scanCount"`
 }
 
 func (h *Handler) redisKeys(params json.RawMessage) (any, *dbxpluginsdk.PluginError) {
@@ -235,8 +238,11 @@ func (h *Handler) redisKeys(params json.RawMessage) (any, *dbxpluginsdk.PluginEr
 		sessionID = h.scanner.Start(nodes, p.Pattern, connID)
 	}
 
+	count := clampCount(p.Count)
+	rounds := clampRounds(p.Rounds)
+	scanCount := clampScanCount(p.ScanCount)
 	page, err := h.scanner.Page(sessionID, h.nodeClients(ctx, conn, client, nodes), connID,
-		clampCount(p.Count), clampRounds(p.Rounds), 0)
+		count, rounds, scanCount)
 	if err != nil {
 		return nil, sessionError(err)
 	}
@@ -253,6 +259,8 @@ func (h *Handler) redisKeys(params json.RawMessage) (any, *dbxpluginsdk.PluginEr
 		"errors":        pageErrors,
 		"dedupeLimited": page.DedupeLimited,
 		"scannedRounds": page.ScannedRounds,
+		"scanCount":     scanCount,
+		"rounds":        rounds,
 	}, nil
 }
 
@@ -567,6 +575,21 @@ func clampRounds(rounds int) int {
 		return maxPageRounds
 	}
 	return rounds
+}
+
+// clampScanCount 限制单次 SCAN 的 COUNT：非正回落 scanner 默认值（5000），
+// 过小/过大夹到 100/50000，避免一次 SCAN 返回过多 key 或过少导致翻页过慢。
+func clampScanCount(scanCount int64) int64 {
+	if scanCount <= 0 {
+		return scanner.DefaultScanCount
+	}
+	if scanCount < minScanCount {
+		return minScanCount
+	}
+	if scanCount > maxScanCount {
+		return maxScanCount
+	}
+	return scanCount
 }
 
 // sessionError 把扫描会话哨兵错误映射为 404/409。
