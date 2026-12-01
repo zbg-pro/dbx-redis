@@ -1,0 +1,13 @@
+schema_version = 1
+
+# Go sidecar：CLI 在打包时用当前宿主平台（GOOS/GOARCH）重新编译 backend/，
+# 产物落在 bin/<target>/redis-sidecar（Windows 为 redis-sidecar.exe）。
+[backend]
+language = "go"
+directory = "backend"
+binary = "redis-sidecar"
+
+# 额外并入的目录。可执行文件由 CLI 从 backend/ 构建后自动放入 bin/<target>/，
+# 因此这里不列 bin（避免把宿主架构的预编译产物重复打进包）。
+[package]
+include = ["assets", "ui"]

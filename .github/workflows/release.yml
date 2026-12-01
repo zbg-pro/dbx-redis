@@ -1,0 +1,157 @@
+name: Release DBX plugin
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            os: macos-14
+            goos: darwin
+            goarch: arm64
+            exe: ""
+          - target: windows-amd64
+            os: windows-latest
+            goos: windows
+            goarch: amd64
+            exe: ".exe"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Test
+        working-directory: backend
+        run: go test ./...
+
+      # 先独立编译一次，验证源码可产出该平台的可执行文件（CLI 打包时会再构建一次到 bin/<target>/）。
+      - name: Build sidecar
+        working-directory: backend
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: |
+          go build -trimpath -ldflags "-s -w" -o "../bin/redis-sidecar${{ matrix.exe }}" .
+          ls -l "../bin/redis-sidecar${{ matrix.exe }}"
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          ID=$(node -p "require('./manifest.json').id")
+          VERSION=$(node -p "require('./manifest.json').version")
+          TAG="${GITHUB_REF_NAME:-v$VERSION}"
+          case "$TAG" in v*) ;; *) TAG="v$VERSION" ;; esac
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ID}-${VERSION}-${{ matrix.target }}.dbxp"
+          echo "artifact url: $URL"
+          npx -y @dbx-app/plugin-cli package . --target "${{ matrix.target }}" --artifact-url "$URL"
+
+      - name: Checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs"), crypto = require("crypto");
+            const files = fs.readdirSync("dist").filter((f) => f.endsWith(".dbxp"));
+            const lines = [];
+            for (const f of files) {
+              const buf = fs.readFileSync("dist/" + f);
+              const sha = crypto.createHash("sha256").update(buf).digest("hex");
+              lines.push(`${sha}  ${f}  ${buf.length} bytes`);
+              console.log(`${f}: sha256=${sha} size=${buf.length}`);
+            }
+            fs.writeFileSync(`dist/SHA256SUMS-${{ matrix.target }}.txt`, lines.join("\n") + "\n");
+          '
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dbxp-${{ matrix.target }}
+          if-no-files-found: error
+          path: |
+            dist/*.dbxp
+            dist/*.artifact.json
+            dist/SHA256SUMS-*.txt
+
+  publish:
+    name: publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      # release-candidates.json 是 DBX Store 自动同步器读取的聚合文件；
+      # candidates/<plugin-id>.json 是手动提 PR 时使用的候选元数据。
+      - name: Generate candidate metadata
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const manifest = require("./manifest.json");
+            const artifacts = fs.readdirSync("artifacts")
+              .filter((f) => f.endsWith(".artifact.json"))
+              .map((f) => JSON.parse(fs.readFileSync("artifacts/" + f, "utf8")))
+              .sort((a, b) => a.target.localeCompare(b.target));
+            const targets = artifacts.map((a) => ({ target: a.target, url: a.url, sha256: a.sha256, size: a.size }));
+            const identity = {
+              id: manifest.id,
+              publisher: manifest.publisher,
+              version: manifest.version,
+              name: manifest.name,
+              description: manifest.description,
+              permissions: manifest.permissions,
+            };
+            fs.writeFileSync("artifacts/release-candidates.json",
+              JSON.stringify({ plugin: identity, artifacts: targets }, null, 2) + "\n");
+            const store = JSON.parse(fs.readFileSync(".dbx-store.json", "utf8"));
+            const candidate = {
+              schemaVersion: 1,
+              id: identity.id,
+              publisher: identity.publisher,
+              version: identity.version,
+              ...store,
+              targets,
+            };
+            fs.writeFileSync(`artifacts/${identity.id}.json`, JSON.stringify(candidate, null, 2) + "\n");
+            console.log(fs.readFileSync("artifacts/release-candidates.json", "utf8"));
+          '
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          gh release view "$TAG" >/dev/null 2>&1 ||
+            gh release create "$TAG" --title "$TAG" --notes "DBX plugin unsigned review candidates (darwin-arm64, windows-amd64)."
+          gh release upload "$TAG" artifacts/* --clobber

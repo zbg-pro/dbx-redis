@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Redis Cluster Client">
+  <defs>
+    <linearGradient id="g" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#d63b3b"/>
+      <stop offset="1" stop-color="#7a1f2b"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#g)"/>
+  <!-- 三个堆叠的数据层 -->
+  <g fill="none" stroke="#fff" stroke-width="3" stroke-linejoin="round">
+    <path d="M14 22 32 14l18 8-18 8-18-8Z"/>
+    <path d="M14 32l18 8 18-8"/>
+    <path d="M14 42l18 8 18-8"/>
+  </g>
+  <!-- 锁扣：TLS -->
+  <circle cx="46" cy="46" r="9" fill="#fff"/>
+  <path d="M42.5 46h7M46 42.5v7" stroke="#7a1f2b" stroke-width="3" stroke-linecap="round"/>
+</svg>
