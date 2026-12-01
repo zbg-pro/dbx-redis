@@ -390,24 +390,44 @@
 
       // 合并本次连续扫描的结果成一页显示（避免停在最后一个空批）
       if (allKeys.length > 0 || state.sessionDone) {
-        state.history.push({
-          keys: allKeys,
-          sessionId: state.sessionId,
-          done: state.sessionDone,
-          errors: allErrors,
-          dedupeLimited,
-          scannedRounds: totalRounds,
-        });
-        state.historyIndex = state.history.length - 1;
-        renderCurrentPage();
+        pushScanPage(allKeys, allErrors, dedupeLimited, totalRounds);
       }
       if (!state.sessionDone && guard >= 10) {
         $('pageInfo').textContent = `已连续扫描 10 轮，累计找到 ${allKeys.length} 条，可点「下一页」继续`;
       }
     } catch (err) {
-      toast(err.message, 'error');
+      const message = (err && err.message) || '扫描失败';
+      if (/timeout|超时/i.test(message)) {
+        // 长扫描在 sidecar 侧可能仍在继续：不能把会话标记为结束，
+        // 否则 nextPage 首行直接 return，「下一页」再也点不动、已收集的 key 也丢了。
+        state.sessionDone = false;
+        const resumable = Boolean(state.sessionId);
+        if (resumable) {
+          pushScanPage(allKeys, allErrors, dedupeLimited, totalRounds);
+          $('pageInfo').textContent = `扫描超时，已保留 ${allKeys.length} 条；扫描仍在后台继续，可点「下一页」接着取`;
+          toast('扫描仍在后台继续，可点「下一页」接着取', 'error');
+        } else {
+          $('pageInfo').textContent = '扫描超时，本次未取到数据，请重试';
+          toast('扫描超时，本次未取到数据，请重试', 'error');
+        }
+        return;
+      }
+      toast(message, 'error');
       state.sessionDone = true;
     }
+  }
+
+  function pushScanPage(keys, errors, dedupeLimited, scannedRounds) {
+    state.history.push({
+      keys,
+      sessionId: state.sessionId,
+      done: state.sessionDone,
+      errors,
+      dedupeLimited,
+      scannedRounds,
+    });
+    state.historyIndex = state.history.length - 1;
+    renderCurrentPage();
   }
 
   async function fetchNextPageOnce(options = {}) {
@@ -621,9 +641,10 @@
     const tbody = table.querySelector('tbody');
     for (const item of detail.items) {
       const tr = document.createElement('tr');
+      const fieldEditable = Boolean(item.field && item.field.editable);
       const fieldText = itemText(item.field);
-      tr.innerHTML = `<td>${escapeHtml(fieldText)}</td><td>${escapeHtml(itemText(item.value))}${item.value.editable ? '' : hexBadge()}</td><td></td>`;
-      if (item.value.editable) {
+      tr.innerHTML = `<td>${escapeHtml(fieldText)}${fieldEditable ? '' : hexBadge()}</td><td>${escapeHtml(itemText(item.value))}${item.value.editable ? '' : hexBadge()}</td><td></td>`;
+      if (item.value.editable && fieldEditable) {
         const editBtn = document.createElement('button');
         editBtn.className = 'ghost';
         editBtn.textContent = '改';
@@ -634,11 +655,14 @@
         });
         tr.lastElementChild.append(editBtn);
       }
-      const delBtn = document.createElement('button');
-      delBtn.className = 'ghost';
-      delBtn.textContent = '删';
-      delBtn.addEventListener('click', () => doEdit({ op: 'hdel', field: fieldText }, `删除 hash 字段「${fieldText}」`));
-      tr.lastElementChild.append(delBtn);
+      // 二进制 field 以 hex 字符串展示，改/删都会打到错误字段，直接不给按钮。
+      if (fieldEditable) {
+        const delBtn = document.createElement('button');
+        delBtn.className = 'ghost';
+        delBtn.textContent = '删';
+        delBtn.addEventListener('click', () => doEdit({ op: 'hdel', field: fieldText }, `删除 hash 字段「${fieldText}」`));
+        tr.lastElementChild.append(delBtn);
+      }
       tbody.appendChild(tr);
     }
     area.appendChild(table);
@@ -718,11 +742,14 @@
       const tr = document.createElement('tr');
       const text = itemText(item);
       tr.innerHTML = `<td>${escapeHtml(text)}${item.editable ? '' : hexBadge()}</td><td></td>`;
-      const delBtn = document.createElement('button');
-      delBtn.className = 'ghost';
-      delBtn.textContent = '删';
-      delBtn.addEventListener('click', () => doEdit({ op: 'srem', member: text }, `从 set 删除成员「${text}」`));
-      tr.lastElementChild.append(delBtn);
+      // 二进制 member 以 hex 展示，删除会作用到错误的字符串，直接不给按钮。
+      if (item.editable) {
+        const delBtn = document.createElement('button');
+        delBtn.className = 'ghost';
+        delBtn.textContent = '删';
+        delBtn.addEventListener('click', () => doEdit({ op: 'srem', member: text }, `从 set 删除成员「${text}」`));
+        tr.lastElementChild.append(delBtn);
+      }
       tbody.appendChild(tr);
     }
     area.appendChild(table);
@@ -748,26 +775,30 @@
     const tbody = table.querySelector('tbody');
     for (const item of detail.items) {
       const tr = document.createElement('tr');
+      const memberEditable = Boolean(item.member && item.member.editable);
       const memberText = itemText(item.member);
-      tr.innerHTML = `<td>${escapeHtml(memberText)}</td><td class="right">${item.score}</td><td></td>`;
-      const editBtn = document.createElement('button');
-      editBtn.className = 'ghost';
-      editBtn.textContent = '改';
-      editBtn.addEventListener('click', () => {
-        const next = window.prompt(`修改成员「${memberText}」的 score`, String(item.score));
-        if (next === null) return;
-        const score = Number(next);
-        if (Number.isNaN(score)) {
-          toast('score 必须是数字', 'error');
-          return;
-        }
-        doEdit({ op: 'zadd', member: memberText, score }, `修改 zset 成员「${memberText}」的 score`);
-      });
-      const delBtn = document.createElement('button');
-      delBtn.className = 'ghost';
-      delBtn.textContent = '删';
-      delBtn.addEventListener('click', () => doEdit({ op: 'zrem', member: memberText }, `从 zset 删除成员「${memberText}」`));
-      tr.lastElementChild.append(editBtn, delBtn);
+      tr.innerHTML = `<td>${escapeHtml(memberText)}${memberEditable ? '' : hexBadge()}</td><td class="right">${item.score}</td><td></td>`;
+      // 二进制 member 以 hex 展示，改 score / 删成员都会作用到错误的字符串。
+      if (memberEditable) {
+        const editBtn = document.createElement('button');
+        editBtn.className = 'ghost';
+        editBtn.textContent = '改';
+        editBtn.addEventListener('click', () => {
+          const next = window.prompt(`修改成员「${memberText}」的 score`, String(item.score));
+          if (next === null) return;
+          const score = Number(next);
+          if (Number.isNaN(score)) {
+            toast('score 必须是数字', 'error');
+            return;
+          }
+          doEdit({ op: 'zadd', member: memberText, score }, `修改 zset 成员「${memberText}」的 score`);
+        });
+        const delBtn = document.createElement('button');
+        delBtn.className = 'ghost';
+        delBtn.textContent = '删';
+        delBtn.addEventListener('click', () => doEdit({ op: 'zrem', member: memberText }, `从 zset 删除成员「${memberText}」`));
+        tr.lastElementChild.append(editBtn, delBtn);
+      }
       tbody.appendChild(tr);
     }
     area.appendChild(table);
@@ -837,11 +868,11 @@
   }
 
   async function doEdit(edit, description, reloadKey) {
-    if (!state.currentKey) return;
+    if (!state.currentKey) return false;
     const ok = await confirmDialog(
       `${description}\n\n连接：${connLabel()}\nkey：${state.currentKey}\n命令：${edit.op}\n\n${auditHint()}`
     );
-    if (!ok) return;
+    if (!ok) return false;
     try {
       const result = await rpc(
         'redis/edit',
@@ -851,8 +882,10 @@
       if (result.warning) toast(result.warning, 'error');
       else toast('操作成功');
       await loadDetail(reloadKey || state.currentKey);
+      return true;
     } catch (err) {
       toast(err.message, 'error');
+      return false;
     }
   }
 
@@ -876,7 +909,7 @@
   async function onDelete() {
     if (!state.currentKey) return;
     const key = state.currentKey;
-    await doEdit({ op: 'unlink' }, '删除 key（UNLINK）', key);
+    if (!(await doEdit({ op: 'unlink' }, '删除 key（UNLINK）', key))) return;
     $('detailBody').hidden = true;
     $('detailEmpty').hidden = false;
     $('detailEmpty').textContent = 'key 已删除';
@@ -888,11 +921,8 @@
     if (!state.currentKey) return;
     const newKey = window.prompt('新的 key 名', state.currentKey);
     if (!newKey || newKey === state.currentKey) return;
-    const oldKey = state.currentKey;
-    await doEdit({ op: 'rename', newKey }, `重命名为「${newKey}」`, newKey);
-    if (state.currentKey === oldKey) {
-      // rename 失败或未执行时保持原 key，不做额外处理
-    }
+    const ok = await doEdit({ op: 'rename', newKey }, `重命名为「${newKey}」`, newKey);
+    if (!ok) return;
     state.currentKey = newKey;
     refreshBrowse();
   }
@@ -928,14 +958,32 @@
     );
     if (!ok) return;
     try {
-      await rpc('redis/edit', { connId: state.connId, key, edit }, { timeoutMs: LONG_TIMEOUT });
-      toast('创建成功');
-      state.currentKey = key;
-      await loadDetail(key);
-      refreshBrowse();
+      await performCreate(key, edit, false);
     } catch (err) {
-      toast(err.message, 'error');
+      // 后端发现 key 已存在：没有确认就返回 400，提示需要 confirmOverwriteExisting。
+      if (!String((err && err.message) || '').includes('confirmOverwriteExisting')) {
+        toast(err.message, 'error');
+        return;
+      }
+      const overwrite = await confirmDialog(
+        `key 已存在：${key}\n\n继续创建（${type}）会把新数据写入已有 key，string 类型会整 key 覆盖，可能丢失原有数据。\n\n连接：${connLabel()}\n\n${auditHint()}`
+      );
+      if (!overwrite) return;
+      try {
+        await performCreate(key, edit, true);
+      } catch (retryErr) {
+        toast(retryErr.message, 'error');
+      }
     }
+  }
+
+  async function performCreate(key, edit, confirmExisting) {
+    const payload = confirmExisting ? { ...edit, confirmOverwriteExisting: true } : edit;
+    await rpc('redis/edit', { connId: state.connId, key, edit: payload }, { timeoutMs: LONG_TIMEOUT });
+    toast('创建成功');
+    state.currentKey = key;
+    await loadDetail(key);
+    refreshBrowse();
   }
 
   // ---------- 连接编辑 ----------
@@ -1139,12 +1187,6 @@
     $('btnNewKey').addEventListener('click', onNewKey);
     $('btnDeleteConn').addEventListener('click', deleteConn);
     $('btnRestoreCache').addEventListener('click', restoreCache);
-    $('fTls').addEventListener('change', () => {
-      if ($('fTls').checked) $('fSkipHost').checked = true;
-    });
-    $('fCluster').addEventListener('change', () => {
-      if ($('fCluster').checked && $('fTls').checked) $('fSkipHost').checked = true;
-    });
   }
 
   function showEnvBanner(text) {
