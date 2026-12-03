@@ -21,11 +21,6 @@ jobs:
             goos: darwin
             goarch: arm64
             exe: ""
-          - target: windows-amd64
-            os: windows-latest
-            goos: windows
-            goarch: amd64
-            exe: ".exe"
     steps:
       - uses: actions/checkout@v4
 
@@ -169,5 +164,5 @@ jobs:
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           gh release view "$TAG" >/dev/null 2>&1 ||
-            gh release create "$TAG" --title "$TAG" --notes "DBX plugin unsigned review candidates (darwin-arm64, windows-amd64)."
+            gh release create "$TAG" --title "$TAG" --notes "DBX plugin unsigned review candidates (darwin-arm64 only)."
           gh release upload "$TAG" artifacts/* --clobber

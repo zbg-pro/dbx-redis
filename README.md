@@ -21,7 +21,7 @@
 - 商店安装：审核通过后从 DBX Store 安装签名版本（每个平台一个包）。
 - 本地安装：下载对应平台的 `.dbxp`，在 DBX 的插件（Plugins）面板用"从本地文件安装"载入；具体入口以当前 DBX 版本的插件页为准。
 
-平台支持：`darwin-arm64`、`windows-amd64`。
+平台支持：**仅 macOS Apple Silicon（`darwin-arm64`）**；Windows / Linux 暂不提供（后续版本再评估）。
 
 ## 连接配置
 

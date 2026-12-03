@@ -5,7 +5,7 @@
   "name": "Redis Cluster Client (TLS)",
   "version": "0.1.0",
   "publisher": "zbg-pro",
-  "description": "Browse and edit Redis / Redis Cluster keys over TLS with private CAs, SCAN paging and an audit trail.",
+  "description": "macOS (Apple Silicon) only. Browse and edit Redis / Redis Cluster keys over TLS with private CAs, SCAN paging and an audit trail.",
   "icon": "assets/plugin.svg",
   "permissions": ["host.storage", "host.workbench"],
   "engines": {
